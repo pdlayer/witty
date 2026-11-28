@@ -134,6 +134,8 @@ pub struct TerminalState {
     last_printed: Option<char>,
     /// Printable ASCII waiting to be written in one batch.
     pending: String,
+    /// Scratch buffer for CSIs with more parameters than fit on the stack.
+    csi_values: Vec<u16>,
     /// Images placed by Sixel or the Kitty graphics protocol.
     pub graphics: Graphics,
     /// The font's cell size in pixels, needed to lay images out on the grid.
@@ -164,10 +166,19 @@ impl TerminalState {
             active_charset: 0,
             last_printed: None,
             pending: String::new(),
+            csi_values: Vec::new(),
             graphics: Graphics::default(),
             cell_size: [8, 16],
             dcs: DcsState::None,
         }
+    }
+
+    /// Move the cursor to a one-based row and column (CUP/HVP).
+    pub(crate) fn cursor_address(&mut self, row: u16, col: u16) {
+        self.cursor_positioned += 1;
+        let grid = self.grid_mut();
+        grid.move_to(col.max(1) as usize - 1, row.max(1) as usize - 1);
+        self.dirty = true;
     }
 
     pub fn active_grid(&self) -> &Grid {
@@ -332,8 +343,26 @@ impl TerminalState {
         self.dirty = true;
     }
 
+    /// Drop the images that text written since the last call covered.
+    ///
+    /// Sixel images live in the cells they were drawn over, as in foot and
+    /// xterm, so a program clears a preview by writing spaces over it.
+    fn flush_written(&mut self) {
+        let written = self.grid_mut().take_written();
+        if written.is_empty() {
+            return;
+        }
+        let screen = self.screen();
+        let base = self.screen_base();
+        self.graphics.clear_written(screen, base, &written);
+    }
+
     /// Decode and place a Sixel image at the cursor.
     fn place_sixel(&mut self, payload: &[u8]) {
+        // Cells written before this image belong to the previous content. Drop
+        // the images they covered now, so a client that erases a preview and
+        // draws the next one in the same burst does not lose the new image.
+        self.flush_written();
         let Some(image) = sixel::decode(payload, &self.palette) else {
             return;
         };
@@ -359,8 +388,11 @@ impl TerminalState {
             z: 0,
             source: [0, 0, 0, 0],
             exact: true,
+            attached: true,
         };
         self.graphics.add_placement(placement);
+        // Later writes in this chunk must be able to erase this image.
+        self.grid_mut().set_track_written(true);
         // Sixel leaves the cursor at the start of the line below the image.
         self.advance_cursor(0, rows, true);
         self.dirty = true;
@@ -471,6 +503,8 @@ impl TerminalState {
 
     fn enter_alt(&mut self, save_cursor: bool) {
         if !self.alt_active {
+            // Writes made so far belong to the main screen.
+            self.flush_written();
             if save_cursor {
                 self.main.saved_cursor = self.main.cursor;
             }
@@ -485,6 +519,8 @@ impl TerminalState {
 
     fn exit_alt(&mut self, restore_cursor: bool) {
         if self.alt_active {
+            // Writes made so far belong to the alternate screen.
+            self.flush_written();
             self.alt_active = false;
             self.graphics.retain_placements(|p| p.screen != Screen::Alt);
             if restore_cursor {
@@ -505,6 +541,7 @@ impl TerminalState {
         if !self.alt_active {
             return;
         }
+        self.flush_written();
         self.alt_active = false;
         self.graphics.retain_placements(|p| p.screen != Screen::Alt);
         self.scroll_offset = 0;
@@ -560,6 +597,20 @@ impl TerminalState {
     /// Write buffered ASCII to the grid and update the derived state.
     fn flush_pending(&mut self) {
         if self.pending.is_empty() {
+            return;
+        }
+        // A cursor move between every character is common in full-screen
+        // programs; writing that one byte directly skips the run machinery.
+        if self.pending.len() == 1 {
+            let byte = self.pending.as_bytes()[0];
+            self.pending.clear();
+            let pen = self.pen;
+            let mut removed = Vec::new();
+            self.grid_mut().put_ascii(byte, pen, &mut removed);
+            self.push_scrollback(removed);
+            self.last_printed = Some(byte as char);
+            self.scroll_offset = 0;
+            self.dirty = true;
             return;
         }
         let mut text = std::mem::take(&mut self.pending);
@@ -871,6 +922,35 @@ impl TerminalState {
                 self.modes.cursor_blink = false;
             }
             _ => {}
+        }
+    }
+
+    /// Collect the parameters and dispatch, without a heap allocation for
+    /// the common short parameter lists.
+    fn handle_csi_flat(&mut self, params: &Params, intermediates: &[u8], action: char) {
+        let mut stack = [0u16; 8];
+        let mut len = 0;
+        let mut overflow = false;
+        'params: for sub in params.iter() {
+            for &value in sub {
+                if len == stack.len() {
+                    overflow = true;
+                    break 'params;
+                }
+                stack[len] = value;
+                len += 1;
+            }
+        }
+        if overflow {
+            self.csi_values.clear();
+            for sub in params.iter() {
+                self.csi_values.extend_from_slice(sub);
+            }
+            let values = std::mem::take(&mut self.csi_values);
+            self.handle_csi(&values, intermediates, action);
+            self.csi_values = values;
+        } else {
+            self.handle_csi(&stack[..len], intermediates, action);
         }
     }
 
@@ -1267,12 +1347,13 @@ impl Perform for TerminalState {
         }
         if action == 'm' && intermediates.is_empty() {
             self.sgr_params(params);
+        } else if (action == 'H' || action == 'f')
+            && intermediates.is_empty()
+            && let Some((row, col)) = simple_cursor_address(params)
+        {
+            self.cursor_address(row, col);
         } else {
-            let mut values = Vec::new();
-            for sub in params.iter() {
-                values.extend_from_slice(sub);
-            }
-            self.handle_csi(&values, intermediates, action);
+            self.handle_csi_flat(params, intermediates, action);
         }
         self.dirty = true;
     }
@@ -1358,12 +1439,141 @@ impl Perform for TerminalState {
     }
 }
 
+/// Whether the VT parser is back in the ground state after these bytes.
+///
+/// Only the last escape matters: everything before it was parsed by the time
+/// that escape arrived. `closed_strings` says that a string opened in this
+/// chunk was also closed in it.
+fn ends_in_ground(bytes: &[u8], closed_strings: bool) -> bool {
+    let Some(pos) = memchr::memrchr(0x1b, bytes) else {
+        return true;
+    };
+    let seq = &bytes[pos..];
+    match seq.get(1) {
+        // A dangling escape continues in the next chunk.
+        None => false,
+        Some(b'[') => seq[2..].iter().any(|byte| (0x40..=0x7e).contains(byte)),
+        Some(b']') | Some(b'P') | Some(b'X') | Some(b'^') => closed_strings,
+        // APC is peeled off before the parser sees it.
+        Some(b'_') => true,
+        Some(byte) if *byte >= 0x30 => true,
+        Some(byte) if (0x20..=0x2f).contains(byte) => seq.get(2).is_some_and(|byte| *byte >= 0x30),
+        _ => false,
+    }
+}
+
+/// One-based position from a plain `row;col` CUP parameter list, or `None`
+/// when the list has subparameters or more than two entries.
+fn simple_cursor_address(params: &Params) -> Option<(u16, u16)> {
+    let mut sub = params.iter();
+    let row = sub.next();
+    let col = sub.next();
+    if sub.next().is_some() {
+        return None;
+    }
+    if row.is_some_and(|values| values.len() != 1) || col.is_some_and(|values| values.len() != 1) {
+        return None;
+    }
+    let row = row.and_then(|values| values.first().copied()).unwrap_or(1);
+    let col = col.and_then(|values| values.first().copied()).unwrap_or(1);
+    Some((row, col))
+}
+
+/// Index just past the terminator of an OSC/DCS/SOS/PM string, or `None`
+/// when the chunk ends inside the string.
+///
+/// An escape that is not `ESC \\` aborts the string; the escape itself is
+/// then parsed normally, so the returned index points at it.
+fn string_end(bytes: &[u8], from: usize, bel: bool) -> Option<(usize, bool)> {
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x07 if bel => return Some((i + 1, false)),
+            // CAN and SUB abort the string in the VT parser as well.
+            0x18 | 0x1a => return Some((i + 1, false)),
+            0x1b => {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    return Some((i + 2, false));
+                }
+                // An escape that is not ST aborts the string.
+                return Some((i, true));
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Recognise `ESC [ row ; col H` (and `f`) without running the VT state
+/// machine. Returns the sequence length and the one-based position.
+///
+/// Anything unusual -- intermediates, subparameters, extra parameters,
+/// oversized values, or a sequence split across chunks -- returns `None` and
+/// is left to the parser.
+fn parse_cup(bytes: &[u8]) -> Option<(usize, u16, u16)> {
+    if bytes.len() < 3 || bytes[0] != 0x1b || bytes[1] != b'[' {
+        return None;
+    }
+    let mut i = 2;
+    let mut row: u32 = 0;
+    let mut col: u32 = 0;
+    let mut digits = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        digits += 1;
+        if digits > 5 {
+            return None;
+        }
+        row = row * 10 + (byte - b'0') as u32;
+        i += 1;
+    }
+    if row > u16::MAX as u32 {
+        return None;
+    }
+    if bytes.get(i) == Some(&b';') {
+        i += 1;
+        let mut digits = 0;
+        while let Some(&byte) = bytes.get(i) {
+            if !byte.is_ascii_digit() {
+                break;
+            }
+            digits += 1;
+            if digits > 5 {
+                return None;
+            }
+            col = col * 10 + (byte - b'0') as u32;
+            i += 1;
+        }
+        if col > u16::MAX as u32 {
+            return None;
+        }
+        if bytes.get(i) == Some(&b';') {
+            return None;
+        }
+    }
+    match bytes.get(i) {
+        Some(b'H') | Some(b'f') => Some((i + 1, row.max(1) as u16, col.max(1) as u16)),
+        _ => None,
+    }
+}
+
 /// The terminal parser plus its state.
 pub struct Terminal {
     parser: vte::Parser,
     state: TerminalState,
     /// APC strings are not part of `vte`, so they are peeled off here.
     apc: ApcScanner,
+    /// An OSC, DCS, SOS or PM string is open. Cursor addressing must not be
+    /// fast-pathed while its payload is passing through.
+    string_open: bool,
+    /// The open string is an OSC, which may also end with BEL.
+    string_bel: bool,
+    /// An escape inside a string aborted it, so the parser may be in the
+    /// middle of a sequence that started in the previous chunk. Skip the
+    /// cursor-addressing shortcut for the next chunk as well.
+    pause_fast: bool,
 }
 
 /// Splits APC strings (`ESC _ ... ESC \`) out of the byte stream. Everything
@@ -1387,6 +1597,9 @@ impl Terminal {
             parser: vte::Parser::new(),
             state: TerminalState::new(cols, rows, scrollback_limit),
             apc: ApcScanner::default(),
+            string_open: false,
+            string_bel: false,
+            pause_fast: false,
         }
     }
 
@@ -1400,32 +1613,76 @@ impl Terminal {
             joined = tail;
             &joined
         };
+        let fast = !std::mem::take(&mut self.pause_fast);
+
+        // Recording written cells is only needed while a cell-attached image
+        // can be erased by text; otherwise it costs ~20% on a text flood.
+        let track = self.state.graphics.attached_placements() > 0;
+        self.state.grid_mut().set_track_written(track);
 
         let mut start = 0;
         let mut i = 0;
         while i < bytes.len() {
-            if !self.apc.in_apc {
-                if bytes[i] != 0x1b {
-                    i += 1;
+            if self.apc.in_apc {
+                if bytes[i] == 0x1b {
+                    match bytes.get(i + 1) {
+                        Some(b'\\') => {
+                            self.finish_apc();
+                            i += 2;
+                        }
+                        Some(b'_') => {
+                            // A new APC starts without terminating the previous
+                            // one. Close it and reprocess the escape.
+                            self.finish_apc();
+                        }
+                        Some(_) => {
+                            // A malformed string still ends at the next escape,
+                            // which is then parsed as a normal sequence.
+                            self.finish_apc();
+                        }
+                        None => {
+                            self.apc.tail.push(0x1b);
+                            start = bytes.len();
+                            i = bytes.len();
+                            continue;
+                        }
+                    }
+                    start = i;
                     continue;
                 }
-                match bytes.get(i + 1) {
-                    Some(b'_') => {
-                        if start < i {
-                            self.parser.advance(&mut self.state, &bytes[start..i]);
-                        }
-                        self.apc.in_apc = true;
-                        self.apc.buffer.clear();
-                        i += 2;
-                        start = i;
+                if self.apc.buffer.len() < MAX_APC_BYTES {
+                    self.apc.buffer.push(bytes[i]);
+                }
+                i += 1;
+                if i == bytes.len() {
+                    start = bytes.len();
+                }
+                continue;
+            }
+
+            if self.string_open {
+                match string_end(bytes, i, self.string_bel) {
+                    Some((end, false)) => {
+                        // The whole string, introducer included, still goes
+                        // through the parser; only the scan for its end is
+                        // ours.
+                        self.parser.advance(&mut self.state, &bytes[start..end]);
+                        i = end;
+                        start = end;
+                        self.string_open = false;
                     }
-                    Some(_) => i += 2,
+                    Some((_, true)) => {
+                        // An escape aborts the string and starts a new
+                        // sequence; hand the rest to the parser so its state
+                        // stays in sync.
+                        self.string_open = false;
+                        self.parser.advance(&mut self.state, &bytes[start..]);
+                        start = bytes.len();
+                        i = bytes.len();
+                    }
                     None => {
-                        // The escape continues in the next chunk.
-                        if start < i {
-                            self.parser.advance(&mut self.state, &bytes[start..i]);
-                        }
-                        self.apc.tail.push(0x1b);
+                        // The string continues in the next chunk.
+                        self.parser.advance(&mut self.state, &bytes[start..]);
                         start = bytes.len();
                         i = bytes.len();
                     }
@@ -1433,44 +1690,69 @@ impl Terminal {
                 continue;
             }
 
-            if bytes[i] == 0x1b {
-                match bytes.get(i + 1) {
-                    Some(b'\\') => {
-                        self.finish_apc();
+            let Some(offset) = memchr::memchr(0x1b, &bytes[i..]) else {
+                break;
+            };
+            i += offset;
+            match bytes.get(i + 1) {
+                Some(b'_') => {
+                    if start < i {
+                        self.parser.advance(&mut self.state, &bytes[start..i]);
+                    }
+                    self.apc.in_apc = true;
+                    self.apc.buffer.clear();
+                    i += 2;
+                    start = i;
+                }
+                Some(b']') => {
+                    self.string_open = true;
+                    self.string_bel = true;
+                    i += 2;
+                }
+                Some(b'P' | b'X' | b'^') => {
+                    self.string_open = true;
+                    self.string_bel = false;
+                    i += 2;
+                }
+                Some(b'[') => {
+                    // Cursor addressing is the most frequent CSI in
+                    // full-screen programs; handling it here skips the
+                    // per-byte state machine for the whole sequence.
+                    if fast && let Some((len, row, col)) = parse_cup(&bytes[i..]) {
+                        if start < i {
+                            self.parser.advance(&mut self.state, &bytes[start..i]);
+                        }
+                        self.state.flush_pending();
+                        self.state.cursor_address(row, col);
+                        i += len;
+                        start = i;
+                    } else {
                         i += 2;
                     }
-                    Some(b'_') => {
-                        // A new APC starts without terminating the previous
-                        // one. Close it and reprocess the escape.
-                        self.finish_apc();
-                    }
-                    Some(_) => {
-                        // A malformed string still ends at the next escape,
-                        // which is then parsed as a normal sequence.
-                        self.finish_apc();
-                    }
-                    None => {
-                        self.apc.tail.push(0x1b);
-                        start = bytes.len();
-                        i = bytes.len();
-                        continue;
-                    }
                 }
-                start = i;
-                continue;
-            }
-            if self.apc.buffer.len() < MAX_APC_BYTES {
-                self.apc.buffer.push(bytes[i]);
-            }
-            i += 1;
-            if i == bytes.len() {
-                start = bytes.len();
+                Some(_) => i += 1,
+                None => {
+                    // The escape continues in the next chunk.
+                    if start < i {
+                        self.parser.advance(&mut self.state, &bytes[start..i]);
+                    }
+                    self.apc.tail.push(0x1b);
+                    start = bytes.len();
+                    i = bytes.len();
+                }
             }
         }
         if start < bytes.len() {
             self.parser.advance(&mut self.state, &bytes[start..]);
         }
         self.state.flush_pending();
+        self.state.flush_written();
+        // A chunk can end in the middle of a sequence. The parser keeps its
+        // own state, so the shortcut has to stay off until the sequence can
+        // no longer be pending.
+        if !self.pause_fast {
+            self.pause_fast = !ends_in_ground(bytes, !self.string_open && !self.apc.in_apc);
+        }
     }
 
     fn finish_apc(&mut self) {
@@ -1568,6 +1850,69 @@ mod tests {
         (0..state.active_grid().rows)
             .map(|y| row_text(state.visible_row(y)).trim_end().to_string())
             .collect()
+    }
+
+    #[test]
+    fn cursor_addressing_moves_the_cursor() {
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"ab\x1b[4;7Hcd");
+        assert_eq!(term.state().cursor_position(), Some((8, 3)));
+        let screen = screen(&term);
+        assert!(screen[3].starts_with("      cd"));
+    }
+
+    #[test]
+    fn an_incomplete_sequence_at_a_chunk_boundary_still_parses() {
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b[1");
+        term.advance(b";2Hx");
+        assert_eq!(term.state().cursor_position(), Some((2, 0)));
+
+        // An escape aborts the pending sequence; the shortcut must not hide
+        // it from the parser.
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b[1");
+        term.advance(b"\x1b[4;7Hx");
+        assert_eq!(term.state().cursor_position(), Some((7, 3)));
+    }
+
+    #[test]
+    fn cursor_addressing_split_across_chunks_moves_the_cursor() {
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b[4");
+        term.advance(b";7Hx");
+        assert_eq!(term.state().cursor_position(), Some((7, 3)));
+    }
+
+    #[test]
+    fn an_escape_inside_a_string_aborts_it_like_the_parser_does() {
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b]0;abc\x1b[2;3Hxy\x07z");
+        // The escape ends the OSC and the cursor sequence runs.
+        assert_eq!(term.state().cursor_position(), Some((5, 1)));
+        assert_eq!(term.state().title, "abc");
+
+        // The same, with the string and the escape split across chunks.
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b]0;abc");
+        term.advance(b"\x1b[2;3Hxy\x07z");
+        assert_eq!(term.state().cursor_position(), Some((5, 1)));
+        assert_eq!(term.state().title, "abc");
+    }
+
+    #[test]
+    fn a_terminated_string_is_still_dispatched() {
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b]0;a title\x07\x1b[2;3Hok");
+        assert_eq!(term.state().title, "a title");
+        assert_eq!(term.state().cursor_position(), Some((4, 1)));
+    }
+
+    #[test]
+    fn subparameters_are_left_to_the_parser() {
+        let mut term = Terminal::new(20, 5, 100);
+        term.advance(b"\x1b[1:2Hx");
+        assert_eq!(term.state().cursor_position(), Some((2, 0)));
     }
 
     #[test]

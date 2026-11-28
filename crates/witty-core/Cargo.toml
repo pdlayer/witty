@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 base64 = "0.22"
+memchr = "2"
 vte.workspace = true
 portable-pty.workspace = true
 unicode-width.workspace = true

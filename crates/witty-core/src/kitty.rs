@@ -195,6 +195,7 @@ fn place(keys: &Keys, id: u64, ctx: &mut Context<'_>) -> Option<(u64, Outcome)> 
         z: keys.z,
         source,
         exact: false,
+        attached: false,
     };
     let placement_id = ctx.graphics.add_placement(placement);
     Some((

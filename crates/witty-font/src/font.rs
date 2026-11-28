@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fontdb::{Database, Family, ID, Query, Stretch, Style as DbStyle, Weight};
+use swash::proxy::CharmapProxy;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::ShapeContext;
 use swash::zeno::Format;
@@ -137,12 +138,23 @@ struct Face {
     /// collection (`.ttc`) share one mapping, and the OS can evict pages that
     /// are not in use instead of keeping a private copy of every font.
     data: Arc<dyn AsRef<[u8]> + Send + Sync>,
-    index: usize,
+    /// Byte offset of this face inside `data`. Looking it up once avoids
+    /// walking the collection's table directory on every character lookup.
+    offset: u32,
+    /// Parsed character-map header. Materializing it is a struct copy, so
+    /// coverage checks skip the cmap subtable scan.
+    charmap: CharmapProxy,
 }
 
 impl Face {
     fn font(&self) -> Option<FontRef<'_>> {
-        FontRef::from_index((*self.data).as_ref(), self.index)
+        FontRef::from_offset((*self.data).as_ref(), self.offset)
+    }
+
+    fn has_char(&self, ch: char) -> bool {
+        self.font()
+            .map(|font| self.charmap.materialize(&font).map(ch) != 0)
+            .unwrap_or(false)
     }
 }
 
@@ -168,7 +180,14 @@ fn load_face(
                 0,
             )
         });
-    faces.push(Face { data, index });
+    let (offset, charmap) = FontRef::from_index((*data).as_ref(), index)
+        .map(|font| (font.offset, CharmapProxy::from_font(&font)))
+        .unwrap_or((0, CharmapProxy::default()));
+    faces.push(Face {
+        data,
+        offset,
+        charmap,
+    });
     let idx = faces.len() - 1;
     face_ids.insert(id, idx);
     idx
@@ -196,6 +215,20 @@ const PREFERRED_MONOSPACE: &[&str] = &[
     "Ubuntu Mono",
     "Menlo",
     "Consolas",
+];
+
+/// Fallback families tried before the rest of the system fonts.
+///
+/// These cover the bulk of mixed-script text: Latin, Greek, Cyrillic and
+/// common symbols (DejaVu Sans), most other scripts (Noto Sans), CJK, symbols
+/// and emoji. The primary monospace face is always consulted first.
+const PREFERRED_FALLBACK: &[&str] = &[
+    "DejaVu Sans",
+    "Noto Sans",
+    "Noto Sans CJK JP",
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols",
+    "Noto Color Emoji",
 ];
 
 pub struct FontSet {
@@ -304,11 +337,33 @@ impl FontSet {
         let italic = load_face(&mut db, &mut faces, &mut face_ids, italic_id);
         let bold_italic = load_face(&mut db, &mut faces, &mut face_ids, bold_italic_id);
 
-        let fallback_ids: Vec<ID> = db
+        let mut fallback_ids: Vec<ID> = db
             .faces()
             .map(|face| face.id)
             .filter(|id| !face_ids.contains_key(id))
             .collect();
+        // Every character missing from the primary face used to probe the
+        // system faces in fontdb order. With a few hundred installed faces
+        // that made the first pass over mixed-script text (and the vtebench
+        // unicode sweep in particular) spend most of its time in coverage
+        // checks. Try broad-coverage families first and prefer their regular
+        // upright face; the rest keeps the original order.
+        fallback_ids.sort_by_key(|id| {
+            let Some(face) = db.face(*id) else {
+                return (usize::MAX, u16::MAX, u8::MAX);
+            };
+            let family = PREFERRED_FALLBACK
+                .iter()
+                .position(|name| face.families.iter().any(|(family, _)| family == name))
+                .unwrap_or(PREFERRED_FALLBACK.len());
+            let weight = face.weight.0.abs_diff(400);
+            let style = match face.style {
+                DbStyle::Normal => 0,
+                DbStyle::Oblique => 1,
+                DbStyle::Italic => 2,
+            };
+            (family, weight, style)
+        });
 
         let bold_synthetic = bold_id == regular_id;
 
@@ -413,10 +468,7 @@ impl FontSet {
     }
 
     fn face_has_char(&self, face_idx: usize, ch: char) -> bool {
-        self.faces[face_idx]
-            .font()
-            .map(|font| font.charmap().map(ch) != 0)
-            .unwrap_or(false)
+        self.faces[face_idx].has_char(ch)
     }
 
     fn find_fallback(&mut self, ch: char) -> Option<usize> {
@@ -471,11 +523,20 @@ impl FontSet {
         let image = {
             let face = &self.faces[face_idx];
             let font = face.font()?;
+            // Grid-fitting keeps stems and box-drawing lines on the pixel
+            // grid, which is what makes the primary monospace face look
+            // sharp. It also costs 3-45x more per cold glyph (Hack: 114 µs
+            // against 2.5 µs), so fallback faces skip it: scripts and symbol
+            // fonts gain little from hinting and dominate mixed-script text.
+            let hinted = face_idx == self.regular
+                || face_idx == self.bold
+                || face_idx == self.italic
+                || face_idx == self.bold_italic;
             let mut scaler = self
                 .scale_ctx
                 .builder(font)
                 .size(self.px)
-                .hint(true)
+                .hint(hinted)
                 .build();
             let mut render = Render::new(&[
                 Source::ColorOutline(0),

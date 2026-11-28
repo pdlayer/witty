@@ -98,12 +98,8 @@ impl Atlas {
             rect[0] + (rect[2] - rect[0]) * 0.5,
             rect[1] + (rect[3] - rect[1]) * 0.5,
         ];
-        atlas.dirty = Some(DirtyRect {
-            x: 0,
-            y: 0,
-            width: ATLAS_SIZE,
-            height: ATLAS_SIZE,
-        });
+        // The first GPU upload copies the whole texture anyway; marking it
+        // dirty here would make the first frame upload all 64 MB again.
         atlas
     }
 
@@ -177,6 +173,47 @@ impl Atlas {
         Some(self.finish_insert(x, y, width, height))
     }
 
+    /// Overwrite an existing RGBA region with new pixels.
+    ///
+    /// Clients may reuse an image id for new data, and reusing the atlas
+    /// region keeps a busy previewer from filling the atlas with dead copies.
+    /// Returns false when the region does not match the new image.
+    pub fn update_rgba(&mut self, uv: [f32; 4], width: u32, height: u32, rgba: &[u8]) -> bool {
+        if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
+            return false;
+        }
+        let size = self.size as f32;
+        let x = (uv[0] * size).round() as u32;
+        let y = (uv[1] * size).round() as u32;
+        let region_w = ((uv[2] - uv[0]) * size).round() as u32;
+        let region_h = ((uv[3] - uv[1]) * size).round() as u32;
+        if region_w != width || region_h != height {
+            return false;
+        }
+        if x + width > self.size || y + height > self.size {
+            return false;
+        }
+        for row in 0..height {
+            let src = (row * width * 4) as usize;
+            let dst = (((y + row) * self.size + x) * 4) as usize;
+            self.data[dst..dst + (width * 4) as usize]
+                .copy_from_slice(&rgba[src..src + (width * 4) as usize]);
+        }
+        self.version += 1;
+        match &mut self.dirty {
+            Some(rect) => rect.add(x, y, width, height),
+            None => {
+                self.dirty = Some(DirtyRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+            }
+        }
+        true
+    }
+
     fn finish_insert(&mut self, x: u32, y: u32, width: u32, height: u32) -> [f32; 4] {
         self.version += 1;
         match &mut self.dirty {
@@ -239,17 +276,20 @@ mod tests {
     }
 
     #[test]
-    fn sets_up_a_white_block_and_a_full_dirty_region() {
+    fn sets_up_a_white_block_and_a_dirty_region() {
         let mut atlas = Atlas::new();
         let [u, v] = atlas.white_uv();
         let x = (u * atlas.size as f32) as u32;
         let y = (v * atlas.size as f32) as u32;
         assert_eq!(pixel(&atlas, x, y), [255, 255, 255, 255]);
 
+        // Only the white block is new; the renderer uploads the whole
+        // texture on its first pass anyway, so the atlas must not claim the
+        // entire 64 MB as dirty.
         let dirty = atlas.take_dirty().expect("initial dirty region");
         assert_eq!(
             (dirty.x, dirty.y, dirty.width, dirty.height),
-            (0, 0, ATLAS_SIZE, ATLAS_SIZE)
+            (0, 0, WHITE_BLOCK, WHITE_BLOCK)
         );
         assert!(atlas.take_dirty().is_none());
     }

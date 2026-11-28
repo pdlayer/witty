@@ -777,10 +777,65 @@ fn an_image_in_the_scrollback_survives_erasing_the_screen() {
 }
 
 #[test]
-fn erasing_a_line_keeps_its_image() {
+fn erasing_a_line_removes_its_image() {
     let mut term = Terminal::new(20, 6, 100);
     term.state_mut().set_cell_size(8, 16);
     term.advance(red_sixel());
-    term.advance(b"\x1b[K");
+    // The cursor is on the line below the image; go back to its line.
+    term.advance(b"\x1b[1;1H\x1b[K");
+    assert_eq!(term.state().graphics.placement_count(), 0);
+}
+
+#[test]
+fn writing_over_a_sixel_image_removes_it() {
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut().set_cell_size(8, 16);
+    term.advance(b"\x1b[2;3H");
+    term.advance(red_sixel());
+    assert_eq!(term.state().graphics.placement_count(), 1);
+
+    // A preview is cleared by writing spaces over its cells, as yazi does.
+    term.advance(b"\x1b[2;3H ");
+    assert_eq!(term.state().graphics.placement_count(), 0);
+}
+
+#[test]
+fn erasing_and_replacing_an_image_in_one_chunk_keeps_the_new_one() {
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut().set_cell_size(8, 16);
+    term.advance(b"\x1b[2;3H");
+    term.advance(red_sixel());
+    assert_eq!(term.state().graphics.placement_count(), 1);
+
+    // yazi clears a preview with spaces and draws the next image in one burst.
+    let mut chunk = b"\x1b[2;3H ".to_vec();
+    chunk.extend_from_slice(red_sixel());
+    term.advance(&chunk);
+    assert_eq!(term.state().graphics.placement_count(), 1);
+}
+
+#[test]
+fn writing_next_to_a_sixel_image_keeps_it() {
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut().set_cell_size(8, 16);
+    term.advance(b"\x1b[2;3H");
+    term.advance(red_sixel());
+
+    term.advance(b"\x1b[2;1Hx");
+    assert_eq!(term.state().graphics.placement_count(), 1);
+}
+
+#[test]
+fn writing_over_a_kitty_image_keeps_it() {
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut().set_cell_size(10, 20);
+    let mut payload = String::from("\x1b_Ga=T,f=32,s=1,v=1,i=9,c=2,r=1;");
+    payload.push_str("AAAAAA==");
+    payload.push_str("\x1b\\");
+    term.advance(payload.as_bytes());
+    assert_eq!(term.state().graphics.placement_count(), 1);
+
+    // Kitty images are deleted by the client, not by text on top of them.
+    term.advance(b"\x1b[1;1Hxx");
     assert_eq!(term.state().graphics.placement_count(), 1);
 }

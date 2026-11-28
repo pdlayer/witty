@@ -228,6 +228,12 @@ pub struct Grid {
     pub tabs: Vec<bool>,
     /// Recycled row buffers, so scrolling does not allocate per line.
     spare_rows: Vec<GridRow>,
+    /// Cells written since the terminal last looked, as `(row, start, end)`.
+    /// The terminal uses this to drop images that the text covered.
+    written: Vec<(usize, usize, usize)>,
+    /// Whether `written` is worth recording. Only cell-attached images care,
+    /// and the bookkeeping costs about 20% on a text flood.
+    track_written: bool,
 }
 
 impl Grid {
@@ -248,6 +254,8 @@ impl Grid {
             insert_mode: false,
             tabs: default_tabs(cols),
             spare_rows: Vec::new(),
+            written: Vec::new(),
+            track_written: false,
         }
     }
 
@@ -279,6 +287,8 @@ impl Grid {
         self.wrap_pending = false;
         self.tabs = default_tabs(cols);
         self.spare_rows.clear();
+        self.written.clear();
+        self.track_written = false;
     }
 
     pub fn reset(&mut self) {
@@ -296,6 +306,8 @@ impl Grid {
         self.insert_mode = false;
         self.tabs = default_tabs(self.cols);
         self.spare_rows.clear();
+        self.written.clear();
+        self.track_written = false;
     }
 
     #[inline]
@@ -324,13 +336,51 @@ impl Grid {
                 row.plain = false;
             }
             *ensure_cell(&mut row.cells, x) = cell;
+            self.note_written(y, x, x + 1);
         }
+    }
+
+    /// Record that `x0..x1` on `y` was overwritten.
+    ///
+    /// Runs are merged with the previous one when they touch, so a full-row
+    /// erase or a long ASCII run costs one entry per row.
+    #[inline]
+    fn note_written(&mut self, y: usize, x0: usize, x1: usize) {
+        if !self.track_written {
+            return;
+        }
+        let x1 = x1.min(self.cols);
+        if x0 >= x1 || y >= self.rows {
+            return;
+        }
+        if let Some(last) = self.written.last_mut()
+            && last.0 == y
+            && x0 <= last.2
+            && last.1 <= x1
+        {
+            last.1 = last.1.min(x0);
+            last.2 = last.2.max(x1);
+            return;
+        }
+        self.written.push((y, x0, x1));
+    }
+
+    /// Start or stop recording written cells. `Terminal` turns this on only
+    /// while a Sixel image could be invalidated by text.
+    pub fn set_track_written(&mut self, track: bool) {
+        self.track_written = track;
+    }
+
+    /// The runs written since the last call, as `(row, start, end)`.
+    pub fn take_written(&mut self) -> Vec<(usize, usize, usize)> {
+        std::mem::take(&mut self.written)
     }
 
     fn clear_row(&mut self, y: usize, pen: Pen) {
         if y >= self.rows {
             return;
         }
+        self.note_written(y, 0, self.cols);
         let row = &mut self.cells[y];
         if pen_is_default(pen) {
             row.cells.clear();
@@ -363,6 +413,7 @@ impl Grid {
         if start >= end {
             return;
         }
+        self.note_written(y, start, end);
         let blank = Cell::blank_with(pen);
         let default_pen = pen_is_default(pen);
         let row = &mut self.cells[y];
@@ -643,6 +694,7 @@ impl Grid {
                         }));
                 }
             }
+            self.note_written(y, x, x + run);
             i += run;
             if run == available {
                 self.cursor.x = self.cols - 1;
@@ -655,7 +707,7 @@ impl Grid {
     }
 
     #[inline]
-    fn put_ascii(&mut self, byte: u8, pen: Pen, removed: &mut Vec<GridRow>) {
+    pub(crate) fn put_ascii(&mut self, byte: u8, pen: Pen, removed: &mut Vec<GridRow>) {
         if self.insert_mode {
             removed.extend(self.put_char(byte as char, pen));
             return;
@@ -815,6 +867,7 @@ impl Grid {
         if y >= self.rows || x >= self.cols {
             return;
         }
+        self.note_written(y, x.saturating_sub(1), (x + 2).min(self.cols));
         let row = &mut self.cells[y];
         if x >= row.cells.len() {
             return;
@@ -873,6 +926,7 @@ impl Grid {
         }
         let x = self.cursor.x.min(self.cols - 1);
         let n = n.min(self.cols - x);
+        self.note_written(y, x, self.cols);
         if x >= self.cells[y].cells.len() {
             if !pen_is_default(pen) {
                 self.erase_range(y, x, x + n, pen);
@@ -901,6 +955,7 @@ impl Grid {
         }
         let x = self.cursor.x.min(self.cols - 1);
         let n = n.min(self.cols - x);
+        self.note_written(y, x, self.cols);
         if x >= self.cells[y].cells.len() {
             if !pen_is_default(pen) {
                 self.erase_range(y, self.cols - n, self.cols, pen);

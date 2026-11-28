@@ -288,10 +288,13 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         match event {
-            // Coalesce PTY wakeups into one redraw request. Draining here
-            // instead would let a fast producer starve `RedrawRequested`
-            // forever.
-            UserEvent::Wake => state.pty_activity = true,
+            // Parse as soon as the reader wakes up. Rendering still happens on
+            // the compositor's schedule; waiting for `RedrawRequested` before
+            // touching the PTY made throughput follow the frame rate.
+            UserEvent::Wake => {
+                state.pty_activity = true;
+                state.drain_pty();
+            }
             UserEvent::DragHover(hover) => {
                 state.window.set_cursor(if hover {
                     CursorIcon::Copy

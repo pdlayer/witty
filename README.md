@@ -196,32 +196,49 @@ into the window buffer. Glyph UVs are versioned so stale atlas entries are
 never reused after an overflow reset. Atlas updates copy only the dirty
 rectangle, and vertex data is suballocated from a reusable arena.
 
-PTY output is read on a separate thread through a bounded channel. The UI
-parses for at most 16 ms before presenting a frame, so a flood of output makes
-progress without waiting for one vsync per read, while backpressure keeps
-memory bounded. Rows are stored individually so scrolling moves pointers
-instead of copying the screen, and scrolled-out rows are recycled.
+PTY output is read on a separate thread through a bounded channel and parsed
+as soon as the reader wakes up, so throughput does not follow the compositor's
+frame rate. A redraw then parses for at most 16 ms before presenting, while
+backpressure keeps memory bounded. Rows are stored individually so scrolling
+moves pointers instead of copying the screen, and scrolled-out rows are
+recycled.
 
 ## Performance
 
 Measured on KDE Wayland, NVIDIA GTX 1660 SUPER, 1920×1080 at 180 Hz, release
-build. Each run starts the terminal, and the shell measures the time from just
-before `cat` until a DSR (`CSI 6n`) response comes back, so the number covers
-PTY transfer, parsing and whatever painting happened along the way. Lower is
-better; best of three runs.
+build, with [vtebench](https://github.com/alacritty/vtebench) 0.3.1
+(`--max-secs 2 --min-bytes 262144`). Higher is better. Terminal versions:
+witty 0.1.0, foot 1.28.0, kitty 0.51.1, Konsole 26.08.3, alacritty 0.17.0,
+kwi 0.1.0.
 
-| Input | witty | foot 1.28 | kitty 0.51 | Konsole |
-| --- | ---: | ---: | ---: | ---: |
-| 496 KB, cold start | 21 ms | 11 ms | 11 ms | 69 ms |
-| 496 KB, warm | 18 ms | 5 ms | 11 ms | 18 ms |
-| 3.97 MB, cold start | 66 ms | 35 ms | 39 ms | 211 ms |
-| 3.97 MB, warm | 58 ms | 26 ms | 36 ms | 154 ms |
+| Benchmark | witty | foot | kitty | Konsole | alacritty | kwi |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `unicode` | 120 | 64 | 20 | 73 | 142 | 52 |
+| `cursor_motion` | 343 | 336 | 131 | 49 | 155 | 147 |
+| `dense_cells` | 155 | 172 | 160 | 45 | 145 | 139 |
+| `light_cells` | 351 | 277 | 522 | 25 | 147 | 371 |
+| `medium_cells` | 191 | 45 | 114 | 16 | 122 | 119 |
+| `sync_medium_cells` | 184 | 51 | 70 | 4 | 124 | 3 |
+| `scrolling_fullscreen` | 214 | 258 | 254 | 44 | 132 | 75 |
+| `scrolling` | 6.7 | 7.1 | 7.0 | 5.8 | 7.1 | 5.4 |
+| `scrolling_top_region` | 6.7 | 7.0 | 7.0 | 6.8 | 7.1 | 6.8 |
+| `scrolling_top_small_region` | 6.8 | 7.0 | 7.0 | 6.8 | 7.1 | 6.8 |
+| `scrolling_bottom_region` | 6.8 | 7.1 | 7.1 | 6.5 | 7.1 | 6.8 |
+| `scrolling_bottom_small_region` | 6.7 | 7.1 | 7.0 | 6.7 | 7.1 | 6.8 |
 
-The parser itself sustains about 110 MB/s on a 4 MB ASCII file in memory
-(`parse_bench`), so the remaining gap on the large flood is PTY transfer and
-frame building. For interactive-sized output witty is in the same range as
-Kitty and Konsole; foot remains the fastest on bulk output. These are
-synthetic flood numbers, not a claim about everyday input latency.
+MB/s, from the mean sample time. vtebench repeats each benchmark script until
+its output reaches `--min-bytes`; when the script's own output is larger, the
+sample is that output, and its size depends on the terminal's grid. The numbers
+above use the actual sample size of each run.
+
+`unicode` is the worst case for glyph lookup: 46,607 distinct characters, of
+which the primary font covers 3%, so most cells go through fallback
+resolution. `cursor_motion` moves the cursor before every character, which
+makes escape-sequence dispatch, not the grid, the bottleneck.
+
+The parser itself sustains about 150 MB/s on a 4 MB ASCII file in memory
+(`parse_bench`), and about 300 MB/s on cursor-addressing-heavy output. These
+are synthetic flood numbers, not a claim about everyday input latency.
 
 ## Testing
 

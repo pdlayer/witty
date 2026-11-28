@@ -163,8 +163,17 @@ pub struct FrameBuilder {
     scratch_run: Vec<RunCell>,
     scratch_columns: Vec<usize>,
     /// Atlas coordinates of each image, keyed by image id, with the atlas
-    /// reset count they belong to.
-    image_uvs: HashMap<u64, (u64, [f32; 4])>,
+    /// reset count and image version they belong to.
+    image_uvs: HashMap<u64, ImageTexture>,
+}
+
+#[derive(Clone, Copy)]
+struct ImageTexture {
+    resets: u64,
+    version: u64,
+    uv: [f32; 4],
+    width: u32,
+    height: u32,
 }
 
 impl FrameBuilder {
@@ -584,7 +593,22 @@ impl FrameBuilder {
                 continue;
             };
             let uv = match self.image_uvs.get(&placement.image) {
-                Some((cached, uv)) if *cached == resets => *uv,
+                Some(entry) if entry.resets == resets && entry.version == image.version => entry.uv,
+                Some(entry)
+                    if entry.resets == resets
+                        && entry.width == image.width
+                        && entry.height == image.height
+                        && fonts.atlas_mut().update_rgba(
+                            entry.uv,
+                            image.width,
+                            image.height,
+                            &image.pixels,
+                        ) =>
+                {
+                    let entry = self.image_uvs.get_mut(&placement.image).unwrap();
+                    entry.version = image.version;
+                    entry.uv
+                }
                 _ => {
                     let Some(uv) =
                         fonts
@@ -603,9 +627,18 @@ impl FrameBuilder {
                         continue;
                     };
                     if self.image_uvs.len() > 64 {
-                        self.image_uvs.retain(|_, (cached, _)| *cached == resets);
+                        self.image_uvs.retain(|_, entry| entry.resets == resets);
                     }
-                    self.image_uvs.insert(placement.image, (resets, uv));
+                    self.image_uvs.insert(
+                        placement.image,
+                        ImageTexture {
+                            resets,
+                            version: image.version,
+                            uv,
+                            width: image.width,
+                            height: image.height,
+                        },
+                    );
                     uv
                 }
             };

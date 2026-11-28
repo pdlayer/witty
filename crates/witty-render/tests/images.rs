@@ -4,13 +4,18 @@ use witty_core::term::Terminal;
 use witty_font::{FontConfig, FontSet};
 use witty_render::{FrameBuilder, FrameOptions};
 
-/// Encode a tiny red image the way a client would.
-fn kitty_red(control: &str) -> Vec<u8> {
-    // 2x2 RGBA, all red.
-    let pixels = [255u8, 0, 0, 255].repeat(4);
+/// Encode a tiny solid image the way a client would.
+fn kitty_rgba(control: &str, color: [u8; 4]) -> Vec<u8> {
+    // 2x2 RGBA.
+    let pixels = color.repeat(4);
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(pixels);
     format!("\x1b_G{control},f=32,s=2,v=2;{encoded}\x1b\\").into_bytes()
+}
+
+/// Encode a tiny red image the way a client would.
+fn kitty_red(control: &str) -> Vec<u8> {
+    kitty_rgba(control, [255, 0, 0, 255])
 }
 
 fn build(fonts: &mut FontSet, term: &Terminal, builder: &mut FrameBuilder) -> witty_render::Frame {
@@ -127,6 +132,44 @@ fn a_deleted_image_disappears() {
     term.advance(b"\x1b_Ga=d,d=I,i=1\x1b\\");
     let frame = build(&mut fonts, &term, &mut builder);
     assert!(frame.quads.iter().all(|quad| quad.uv[0] == quad.uv[2]));
+}
+
+#[test]
+fn reusing_an_image_id_shows_the_new_pixels() {
+    let Ok(mut fonts) = FontSet::new(&FontConfig::default()) else {
+        return;
+    };
+    let metrics = fonts.metrics();
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut()
+        .set_cell_size(metrics.width.round() as u32, metrics.height.round() as u32);
+
+    let mut builder = FrameBuilder::new();
+    let sample = |fonts: &mut FontSet, term: &Terminal, builder: &mut FrameBuilder| {
+        let frame = build(fonts, term, builder);
+        let quad = frame
+            .quads
+            .iter()
+            .find(|quad| quad.uv[0] != quad.uv[2])
+            .expect("the image quad was emitted");
+        let u = (quad.uv[0] + quad.uv[2]) * 0.5;
+        let v = (quad.uv[1] + quad.uv[3]) * 0.5;
+        let x = (u * fonts.atlas().size as f32) as usize;
+        let y = (v * fonts.atlas().size as f32) as usize;
+        let idx = (y * fonts.atlas().size as usize + x) * 4;
+        [
+            fonts.atlas().data[idx],
+            fonts.atlas().data[idx + 1],
+            fonts.atlas().data[idx + 2],
+        ]
+    };
+
+    term.advance(&kitty_red("a=T,i=1,c=2,r=1"));
+    assert_eq!(sample(&mut fonts, &term, &mut builder), [255, 0, 0]);
+
+    // The same id with new pixels must replace the cached atlas region.
+    term.advance(&kitty_rgba("a=T,i=1,c=2,r=1", [0, 255, 0, 255]));
+    assert_eq!(sample(&mut fonts, &term, &mut builder), [0, 255, 0]);
 }
 
 #[test]

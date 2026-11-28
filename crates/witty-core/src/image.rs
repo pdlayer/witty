@@ -21,6 +21,9 @@ pub struct RgbaImage {
     pub height: u32,
     /// Straight (non-premultiplied) RGBA pixels, row-major.
     pub pixels: Vec<u8>,
+    /// Bumped whenever a client replaces the pixels of an image id. Renderers
+    /// cache the atlas region by id, so they need to see the change.
+    pub version: u64,
 }
 
 impl RgbaImage {
@@ -35,6 +38,7 @@ impl RgbaImage {
             width,
             height,
             pixels,
+            version: 0,
         })
     }
 }
@@ -68,6 +72,10 @@ pub struct Placement {
     pub source: [u32; 4],
     /// Draw at the image's own pixel size instead of fitting the cell box.
     pub exact: bool,
+    /// Whether the image lives in the cells it covers, so writing or erasing
+    /// those cells removes it (Sixel), or the client owns its lifetime
+    /// (the Kitty protocol).
+    pub attached: bool,
 }
 
 impl Placement {
@@ -88,9 +96,13 @@ pub struct Graphics {
     pixels: usize,
     next_id: u64,
     next_placement: u64,
+    next_version: u64,
     /// Kitty image numbers, which are not unique, mapped to the newest image.
     numbers: HashMap<u64, u64>,
     pub placements: Vec<Placement>,
+    /// Placements that live in the cells they cover, so the terminal only has
+    /// to track written cells while this is non-zero.
+    attached: usize,
     pub(crate) upload: Option<Upload>,
 }
 
@@ -107,8 +119,10 @@ impl Graphics {
         self.images.get(&id)
     }
 
-    pub fn insert_image(&mut self, id: u64, image: RgbaImage) {
+    pub fn insert_image(&mut self, id: u64, mut image: RgbaImage) {
         self.remove_image(id);
+        self.next_version = self.next_version.wrapping_add(1).max(1);
+        image.version = self.next_version;
         self.pixels += image.width as usize * image.height as usize;
         self.order.push(id);
         self.images.insert(id, image);
@@ -125,7 +139,7 @@ impl Graphics {
                 .saturating_sub(image.width as usize * image.height as usize);
             self.order.retain(|&other| other != id);
         }
-        self.placements.retain(|placement| placement.image != id);
+        self.retain_placements(|placement| placement.image != id);
     }
 
     /// An id for a client that did not pick one.
@@ -142,11 +156,17 @@ impl Graphics {
             self.next_placement = self.next_placement.wrapping_add(1).max(1);
             placement.placement = self.next_placement;
         }
+        if placement.attached {
+            self.attached += 1;
+        }
         self.placements.push(placement);
         // A program that never deletes its images must not grow the list
         // without bound.
         if self.placements.len() > MAX_PLACEMENTS {
-            self.placements.remove(0);
+            let removed = self.placements.remove(0);
+            if removed.attached {
+                self.attached -= 1;
+            }
         }
         self.next_placement
     }
@@ -154,6 +174,12 @@ impl Graphics {
     /// Drop the placements that are no longer on the screen.
     pub fn retain_placements(&mut self, keep: impl Fn(&Placement) -> bool) {
         self.placements.retain(keep);
+        self.attached = self.placements.iter().filter(|p| p.attached).count();
+    }
+
+    /// How many placements are tied to their cells (Sixel).
+    pub fn attached_placements(&self) -> usize {
+        self.attached
     }
 
     /// The oldest scrollback row was dropped: images anchored to it move up.
@@ -161,18 +187,46 @@ impl Graphics {
     /// `first_row` is the top row of the screen in absolute rows.
     pub fn clear_visible(&mut self, screen: Screen, first_row: usize, rows: usize) {
         let last = first_row + rows;
-        self.placements
-            .retain(|p| p.screen != screen || p.row + p.rows.max(1) <= first_row || p.row >= last);
+        self.retain_placements(|p| {
+            p.screen != screen || p.row + p.rows.max(1) <= first_row || p.row >= last
+        });
+    }
+
+    /// Drop the placements whose cells were overwritten by text.
+    ///
+    /// `runs` are `(row, start, end)` screen rows of the grid `screen`
+    /// belongs to, so `base` is the absolute row of its first line. Only
+    /// cell-attached images (Sixel) go away; Kitty images are deleted by the
+    /// client and may sit on top of text.
+    pub fn clear_written(&mut self, screen: Screen, base: usize, runs: &[(usize, usize, usize)]) {
+        if self.placements.is_empty() || runs.is_empty() {
+            return;
+        }
+        self.retain_placements(|p| {
+            if p.screen != screen || !p.attached {
+                return true;
+            }
+            // Rows above the first visible line are in the scrollback.
+            let top = p.row.saturating_sub(base);
+            let bottom = (p.row + p.rows.max(1)).saturating_sub(base);
+            if bottom == 0 {
+                return true;
+            }
+            let left = p.col;
+            let right = left + p.cols.max(1);
+            !runs
+                .iter()
+                .any(|&(y, start, end)| y >= top && y < bottom && start < right && end > left)
+        });
     }
 
     /// Drop every placement of one screen, including its scrollback rows.
     pub fn clear_screen(&mut self, screen: Screen) {
-        self.placements.retain(|p| p.screen != screen);
+        self.retain_placements(|p| p.screen != screen);
     }
 
     pub fn trim_history(&mut self) {
-        self.placements
-            .retain(|p| p.screen != Screen::Main || p.row > 0);
+        self.retain_placements(|p| p.screen != Screen::Main || p.row > 0);
         for placement in &mut self.placements {
             if placement.screen == Screen::Main {
                 placement.row -= 1;
@@ -186,6 +240,7 @@ impl Graphics {
         self.numbers.clear();
         self.pixels = 0;
         self.placements.clear();
+        self.attached = 0;
     }
 
     pub fn image_count(&self) -> usize {
@@ -249,6 +304,7 @@ mod tests {
             z: 0,
             source: [0, 0, 2, 2],
             exact: false,
+            attached: false,
         });
         assert_eq!(graphics.placement_count(), 1);
         graphics.remove_image(7);
@@ -285,6 +341,7 @@ mod tests {
             z: 0,
             source: [0, 0, 2, 2],
             exact: false,
+            attached: false,
         });
         graphics.trim_history();
         assert_eq!(graphics.placements[0].row, 2);

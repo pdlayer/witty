@@ -3856,6 +3856,7 @@ name = "witty-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "memchr",
  "png",
  "portable-pty",
  "rustix 1.1.6",
