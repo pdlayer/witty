@@ -318,6 +318,21 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_v_reaches_the_child_as_a_raw_byte() {
+        // TUIs read images from the clipboard themselves when they see 0x16,
+        // so Ctrl+V must not be turned into a paste shortcut.
+        assert_eq!(
+            shortcut(PhysicalKey::Code(KeyCode::KeyV), ModifiersState::CONTROL),
+            None
+        );
+        assert_eq!(control_byte("v"), Some(0x16));
+        assert_eq!(
+            physical_control_byte(PhysicalKey::Code(KeyCode::KeyV)),
+            Some(0x16)
+        );
+    }
+
+    #[test]
     fn shortcuts_require_ctrl_and_shift() {
         for modifiers in [
             ModifiersState::CONTROL,

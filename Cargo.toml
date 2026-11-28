@@ -32,7 +32,6 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-sys = { version = "0.31", features = ["client", "dlopen"] }
 rustix = { version = "1", features = ["pipe", "event", "termios"] }
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 json5 = "1.3"
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }

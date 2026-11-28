@@ -17,7 +17,6 @@ witty-render.workspace = true
 winit.workspace = true
 raw-window-handle.workspace = true
 arboard.workspace = true
-image.workspace = true
 json5.workspace = true
 serde.workspace = true
 serde_json.workspace = true

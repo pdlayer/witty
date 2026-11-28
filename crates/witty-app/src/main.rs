@@ -860,35 +860,16 @@ impl State {
             warn!("paste requested but the clipboard is unavailable");
             return;
         };
+        // Only text travels through the PTY. Images stay on the clipboard for
+        // the child to read itself: TUIs such as opencode read image/png from
+        // the Wayland clipboard when they see Ctrl+V (0x16).
         let text = clipboard.get_text().unwrap_or_default();
-        if !text.is_empty() {
-            debug!(chars = text.chars().count(), "clipboard text read");
-            self.paste_text(&text);
+        if text.is_empty() {
+            debug!("clipboard has no text; leaving images to the child");
             return;
         }
-
-        // A screenshot on the clipboard has no text representation, so paste a
-        // path to it instead: TUIs such as opencode attach images by path.
-        let image = match clipboard.get_image() {
-            Ok(image) => image,
-            Err(error) => {
-                debug!("clipboard has no text or image: {error}");
-                return;
-            }
-        };
-        match save_pasted_image(&image) {
-            Ok(path) => {
-                debug!(
-                    width = image.width,
-                    height = image.height,
-                    path = %path.display(),
-                    "clipboard image saved"
-                );
-                let text = shell_quote(&path.to_string_lossy());
-                self.paste_text(&text);
-            }
-            Err(error) => warn!("failed to save clipboard image: {error}"),
-        }
+        debug!(chars = text.chars().count(), "clipboard text read");
+        self.paste_text(&text);
     }
 
     /// Send text to the child the same way a paste does, honouring bracketed
@@ -1306,23 +1287,6 @@ fn track_alt_owner(alt_active: bool, shell: u32, current: u32, owner: &mut Optio
     owner.take().is_some()
 }
 
-/// Write a clipboard image to a PNG file so it can be pasted as a path.
-fn save_pasted_image(image: &arboard::ImageData<'_>) -> Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("witty-paste-{}-{nanos}.png", std::process::id()));
-    image::save_buffer(
-        &path,
-        &image.bytes,
-        image.width as u32,
-        image.height as u32,
-        image::ExtendedColorType::Rgba8,
-    )?;
-    Ok(path)
-}
-
 /// Quote a path for the shell only when it contains characters the shell
 /// would otherwise interpret. Non-ASCII characters are safe unquoted.
 fn shell_quote(text: &str) -> String {
@@ -1351,9 +1315,9 @@ fn shell_quote(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::shell_quote;
     #[cfg(unix)]
     use super::track_alt_owner;
-    use super::{save_pasted_image, shell_quote};
 
     #[test]
     fn plain_paths_stay_unquoted() {
@@ -1417,20 +1381,5 @@ mod tests {
     #[test]
     fn empty_is_quoted() {
         assert_eq!(shell_quote(""), "''");
-    }
-
-    #[test]
-    fn clipboard_images_are_saved_as_png() {
-        let image = arboard::ImageData {
-            width: 2,
-            height: 1,
-            bytes: vec![255, 0, 0, 255, 0, 255, 0, 255].into(),
-        };
-        let path = save_pasted_image(&image).unwrap();
-        let decoded = image::open(&path).unwrap().to_rgba8();
-        assert_eq!(decoded.dimensions(), (2, 1));
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
-        let _ = std::fs::remove_file(path);
     }
 }
