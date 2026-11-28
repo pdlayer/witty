@@ -5,5 +5,8 @@ pub mod frame;
 pub mod gpu;
 
 pub use cpu::CpuRenderer;
-pub use frame::{Frame, FrameBuilder, FrameOptions, Highlight, Quad, SearchBar, Selection};
+pub use frame::{
+    Frame, FrameBuilder, FrameOptions, Highlight, Quad, SETTLE_DURATION, SearchBar, Selection,
+    Settling,
+};
 pub use gpu::GpuRenderer;

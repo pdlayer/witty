@@ -24,10 +24,11 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
 use witty_core::pty::{PtyEvent, PtySession};
-use witty_core::term::{MouseEncoding, MouseMode, Terminal};
+use witty_core::term::{MouseEncoding, MouseMode, Terminal, TerminalState};
 use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
 use witty_render::{
-    CpuRenderer, Frame, FrameBuilder, FrameOptions, GpuRenderer, SearchBar, Selection,
+    CpuRenderer, Frame, FrameBuilder, FrameOptions, GpuRenderer, SETTLE_DURATION, SearchBar,
+    Selection, Settling,
 };
 
 use crate::config::{Config, RendererChoice};
@@ -36,10 +37,23 @@ use crate::search::SearchState;
 use crate::selection::selection_text;
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// How long a typed character may take to come back from the shell before its
+/// pending echo is forgotten.
+const ECHO_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum PTY bytes parsed before yielding back to the event loop.
 const PTY_BATCH_BYTES: usize = 128 * 1024;
 /// Maximum number of PTY reads handled in one batch.
 const PTY_BATCH_EVENTS: usize = 64;
+
+/// A character just sent to the PTY that the shell is expected to echo back at
+/// a known cell.
+#[derive(Clone, Copy, Debug)]
+struct PendingEcho {
+    at: Instant,
+    row: usize,
+    col: usize,
+    ch: char,
+}
 
 #[derive(Debug)]
 enum UserEvent {
@@ -442,6 +456,10 @@ struct State {
     blink_on: bool,
     next_blink: Instant,
     title: String,
+    /// Glyphs the user typed that are still settling into place.
+    settling: Vec<Settling>,
+    /// The echo of the character that was typed last.
+    pending_echo: Option<PendingEcho>,
 }
 
 impl State {
@@ -547,6 +565,8 @@ impl State {
             clipboard,
             focused: true,
             blink_on: true,
+            settling: Vec::new(),
+            pending_echo: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
             title: String::new(),
         })
@@ -649,6 +669,7 @@ impl State {
         self.pty_pending = pending;
 
         if received {
+            self.collect_echo();
             trace!(
                 bytes,
                 events,
@@ -683,6 +704,28 @@ impl State {
         }
 
         received || pending || exited
+    }
+
+    /// Animate a character the shell echoed back into the cell where the
+    /// cursor was when the key was typed.
+    fn collect_echo(&mut self) {
+        let Some(pending) = self.pending_echo else {
+            return;
+        };
+        if pending.at.elapsed() > ECHO_TIMEOUT {
+            self.pending_echo = None;
+            return;
+        }
+        if !echo_landed(&pending, self.term.state()) {
+            return;
+        }
+        self.pending_echo = None;
+        self.settling.push(Settling {
+            row: pending.row,
+            col: pending.col,
+            ch: pending.ch,
+            start: Instant::now(),
+        });
     }
 
     /// Track which foreground job owns the alternate screen and recover from a
@@ -745,6 +788,9 @@ impl State {
         }
         self.resize(size);
 
+        self.settling
+            .retain(|settling| settling.start.elapsed() < SETTLE_DURATION);
+
         let build_started = Instant::now();
         let frame = {
             let bar_text = self.search.bar_text();
@@ -757,6 +803,7 @@ impl State {
                 search: self.search.active.then_some(SearchBar {
                     text: bar_text.as_str(),
                 }),
+                settling: &self.settling,
             };
             self.frame_builder.build(
                 &mut self.fonts,
@@ -791,7 +838,7 @@ impl State {
             self.perf_render = Duration::ZERO;
         }
 
-        if self.pty_pending {
+        if self.pty_pending || !self.settling.is_empty() {
             self.window.request_redraw();
         }
 
@@ -1047,6 +1094,19 @@ impl State {
         let application_cursor = self.term.state().modes.application_cursor;
         if let Some(bytes) = encode_key(&event, modifiers, application_cursor) {
             self.term.state_mut().reset_scroll();
+            // Only plain typing settles: the shell echoes the character at the
+            // cursor, and the glyph animates once it lands there.
+            self.pending_echo = typed_char(event.text.as_deref(), modifiers).and_then(|ch| {
+                self.term
+                    .state()
+                    .cursor_position()
+                    .map(|(col, row)| PendingEcho {
+                        at: Instant::now(),
+                        row,
+                        col,
+                        ch,
+                    })
+            });
             self.write_pty(&bytes);
             self.window.request_redraw();
         }
@@ -1287,6 +1347,28 @@ fn track_alt_owner(alt_active: bool, shell: u32, current: u32, owner: &mut Optio
     owner.take().is_some()
 }
 
+/// Whether the shell echoed a typed character into the cell it was typed at.
+fn echo_landed(pending: &PendingEcho, state: &TerminalState) -> bool {
+    let grid = state.active_grid();
+    state.scroll_offset == 0
+        && pending.row < grid.rows
+        && pending.col < grid.cols
+        && grid.cell(pending.col, pending.row).ch == pending.ch
+}
+
+/// The single printable character a key event types into the terminal.
+///
+/// Shortcuts, Alt combinations and multi-character IME commits are not echoed
+/// glyph by glyph, so they must not animate.
+fn typed_char(text: Option<&str>, modifiers: ModifiersState) -> Option<char> {
+    if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
+        return None;
+    }
+    let mut chars = text?.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && !ch.is_control()).then_some(ch)
+}
+
 /// Quote a path for the shell only when it contains characters the shell
 /// would otherwise interpret. Non-ASCII characters are safe unquoted.
 fn shell_quote(text: &str) -> String {
@@ -1315,9 +1397,12 @@ fn shell_quote(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
     #[cfg(unix)]
     use super::track_alt_owner;
+    use super::{PendingEcho, echo_landed, shell_quote, typed_char};
+    use std::time::Instant;
+    use winit::keyboard::ModifiersState;
+    use witty_core::term::Terminal;
 
     #[test]
     fn plain_paths_stay_unquoted() {
@@ -1376,6 +1461,45 @@ mod tests {
         let mut owner = Some(20);
         assert!(!track_alt_owner(false, 10, 10, &mut owner));
         assert_eq!(owner, None);
+    }
+
+    fn pending(ch: char, row: usize, col: usize) -> PendingEcho {
+        PendingEcho {
+            at: Instant::now(),
+            row,
+            col,
+            ch,
+        }
+    }
+
+    #[test]
+    fn an_echo_lands_in_the_cell_it_was_typed_at() {
+        let mut term = Terminal::new(10, 3, 100);
+        term.advance(b"hi");
+        assert!(echo_landed(&pending('h', 0, 0), term.state()));
+        assert!(echo_landed(&pending('i', 0, 1), term.state()));
+        // Another character in the same cell is not the echo.
+        assert!(!echo_landed(&pending('x', 0, 0), term.state()));
+        // A stale row or column must not panic after a resize.
+        assert!(!echo_landed(&pending('h', 9, 0), term.state()));
+        assert!(!echo_landed(&pending('h', 0, 9), term.state()));
+        // Scrolling shows history instead of the live grid.
+        term.state_mut().scroll_offset = 1;
+        assert!(!echo_landed(&pending('h', 0, 0), term.state()));
+    }
+
+    #[test]
+    fn only_plain_typing_settles() {
+        assert_eq!(typed_char(Some("a"), ModifiersState::empty()), Some('a'));
+        // Uppercase and non-Latin layouts still type a single character.
+        assert_eq!(typed_char(Some("П"), ModifiersState::SHIFT), Some('П'));
+        // Shortcuts, Alt combinations and IME commits are not echoed glyph by
+        // glyph.
+        assert_eq!(typed_char(Some("a"), ModifiersState::CONTROL), None);
+        assert_eq!(typed_char(Some("a"), ModifiersState::ALT), None);
+        assert_eq!(typed_char(Some("ab"), ModifiersState::empty()), None);
+        assert_eq!(typed_char(Some("\r"), ModifiersState::empty()), None);
+        assert_eq!(typed_char(None, ModifiersState::empty()), None);
     }
 
     #[test]

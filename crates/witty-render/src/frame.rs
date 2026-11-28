@@ -4,6 +4,8 @@
 //! triangles, while the software backend blends them directly into a pixel
 //! buffer.
 
+use std::time::{Duration, Instant};
+
 use witty_core::color::Palette;
 use witty_core::grid::Cell;
 use witty_core::term::{CursorStyle, TerminalState};
@@ -11,6 +13,32 @@ use witty_font::{FontSet, RunCell, TextStyle};
 
 /// Search-match background.
 pub const HIGHLIGHT_BG: [u8; 3] = [0x5a, 0x4a, 0x00];
+
+/// How long a typed glyph takes to settle into its cell.
+pub const SETTLE_DURATION: Duration = Duration::from_millis(110);
+/// How far below its final position a settling glyph starts, in pixels.
+const SETTLE_RISE: f32 = 1.0;
+/// How transparent a settling glyph is when it first appears.
+const SETTLE_FADE: f32 = 0.55;
+
+/// A glyph the user just typed that is settling into place.
+#[derive(Clone, Copy, Debug)]
+pub struct Settling {
+    /// Row in the visible grid.
+    pub row: usize,
+    /// Column in the visible grid.
+    pub col: usize,
+    /// The character that was typed. The cell must still hold it, otherwise
+    /// the animation would land on unrelated output.
+    pub ch: char,
+    pub start: Instant,
+}
+
+/// Downward offset in pixels and opacity for a glyph that is settling.
+fn settle_style(progress: f32) -> (f32, f32) {
+    let remaining = (1.0 - progress.clamp(0.0, 1.0)).powi(2);
+    (SETTLE_RISE * remaining, 1.0 - SETTLE_FADE * remaining)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Quad {
@@ -86,6 +114,7 @@ pub struct FrameOptions<'a> {
     pub highlights: &'a [Highlight],
     pub preedit: Option<&'a str>,
     pub search: Option<SearchBar<'a>>,
+    pub settling: &'a [Settling],
 }
 
 impl Default for FrameOptions<'_> {
@@ -97,6 +126,7 @@ impl Default for FrameOptions<'_> {
             highlights: &[],
             preedit: None,
             search: None,
+            settling: &[],
         }
     }
 }
@@ -287,7 +317,7 @@ impl FrameBuilder {
                     let block =
                         cursor_on && cursor_style == CursorStyle::Block && cursor == Some((col, y));
                     let color = cell_fg(&cell, palette, col, block, row_hl);
-                    let glyph_color = if glyph.glyph.is_color {
+                    let mut glyph_color = if glyph.glyph.is_color {
                         [1.0, 1.0, 1.0, 1.0]
                     } else {
                         rgba(color)
@@ -296,8 +326,19 @@ impl FrameBuilder {
                         + col as f32 * metrics.width
                         + glyph.glyph.left
                         + glyph.x_offset;
-                    let gy = opts.padding[1] + y as f32 * metrics.height + metrics.baseline
+                    let mut gy = opts.padding[1] + y as f32 * metrics.height + metrics.baseline
                         - glyph.glyph.top;
+                    // Only a glyph the user typed, still in the cell where it
+                    // was echoed, settles into place.
+                    if let Some(settling) = opts.settling.iter().find(|settling| {
+                        settling.row == y && settling.col == col && settling.ch == cell.ch
+                    }) {
+                        let progress =
+                            settling.start.elapsed().as_secs_f32() / SETTLE_DURATION.as_secs_f32();
+                        let (rise, alpha) = settle_style(progress);
+                        gy += rise;
+                        glyph_color[3] *= alpha;
+                    }
                     push_quad(
                         &mut frame,
                         gx,
@@ -574,4 +615,30 @@ pub fn rgba(rgb: [u8; 3]) -> [f32; 4] {
         rgb[2] as f32 / 255.0,
         1.0,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SETTLE_FADE, SETTLE_RISE, settle_style};
+
+    #[test]
+    fn a_settling_glyph_starts_low_and_faint() {
+        let (rise, alpha) = settle_style(0.0);
+        assert_eq!(rise, SETTLE_RISE);
+        assert_eq!(alpha, 1.0 - SETTLE_FADE);
+    }
+
+    #[test]
+    fn a_settled_glyph_is_fully_placed() {
+        assert_eq!(settle_style(1.0), (0.0, 1.0));
+        // Late frames must not overshoot back below the cell.
+        assert_eq!(settle_style(1.5), (0.0, 1.0));
+    }
+
+    #[test]
+    fn settling_eases_out() {
+        let (rise, alpha) = settle_style(0.5);
+        assert!(rise > 0.0 && rise < SETTLE_RISE / 2.0);
+        assert!(alpha > 1.0 - SETTLE_FADE / 2.0);
+    }
 }
