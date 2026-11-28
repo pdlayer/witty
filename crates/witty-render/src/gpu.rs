@@ -514,6 +514,14 @@ impl GpuRenderer {
                 frame.height as f32,
             );
         }
+        if let Some(trail) = &frame.trail {
+            push_trail(
+                &mut self.vertices,
+                trail,
+                frame.width as f32,
+                frame.height as f32,
+            );
+        }
         let draw_count = self.vertices.len() as u32;
         if self.vertices.is_empty() {
             self.vertices.push(TextVertex {
@@ -768,4 +776,19 @@ fn push_quad(out: &mut Vec<TextVertex>, quad: &crate::frame::Quad, width: f32, h
     out.push(vertex(x0, y0, u0, v0));
     out.push(vertex(x1, y1, u1, v1));
     out.push(vertex(x0, y1, u0, v1));
+}
+
+/// The trail is a general quad, so its four corners are used as they are
+/// instead of being expanded from a rectangle.
+fn push_trail(out: &mut Vec<TextVertex>, trail: &crate::frame::TrailQuad, width: f32, height: f32) {
+    let [u, v] = trail.uv;
+    let vertex = |[x, y]: [f32; 2]| TextVertex {
+        position: [x / width * 2.0 - 1.0, y / height * 2.0 - 1.0],
+        uv: [u, v],
+        color: trail.color,
+    };
+    let [tr, br, bl, tl] = trail.corners.map(vertex);
+    for v in [tr, br, bl, tr, bl, tl] {
+        out.push(v);
+    }
 }

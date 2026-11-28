@@ -25,7 +25,7 @@ use winit::window::{CursorIcon, Window};
 
 use witty_core::grid::Grid;
 use witty_core::pty::{PtyEvent, PtySession};
-use witty_core::term::{MouseEncoding, MouseMode, Terminal};
+use witty_core::term::{CursorStyle, MouseEncoding, MouseMode, Terminal};
 use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
 use witty_render::{
     CpuRenderer, CursorTrail, Frame, FrameBuilder, FrameOptions, GpuRenderer, SETTLE_DURATION,
@@ -38,6 +38,8 @@ use crate::search::SearchState;
 use crate::selection::selection_text;
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// Animation frame interval while a trail or a settling glyph is moving.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(8);
 /// How long a typed character may take to come back from the shell before its
 /// pending echo is forgotten.
 const ECHO_TIMEOUT: Duration = Duration::from_millis(250);
@@ -305,18 +307,31 @@ impl ApplicationHandler<UserEvent> for App {
             state.pty_activity = false;
             state.window.request_redraw();
         }
-        if !state.config.cursor_blink || !state.focused {
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
-        }
 
         let now = Instant::now();
-        if now >= state.next_blink {
-            state.blink_on = !state.blink_on;
-            state.next_blink = now + BLINK_INTERVAL;
-            state.window.request_redraw();
+        // Animations are paced here instead of asking for another redraw from
+        // inside `redraw`, which the compositor would serve as fast as it can.
+        let animating = state.pty_pending || !state.settling.is_empty() || state.trail_rendering;
+        let mut wake = None;
+        if animating {
+            if now >= state.next_animation_frame {
+                state.window.request_redraw();
+                state.next_animation_frame = now + ANIMATION_INTERVAL;
+            }
+            wake = Some(state.next_animation_frame);
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_blink));
+        if state.config.cursor_blink && state.focused {
+            if now >= state.next_blink {
+                state.blink_on = !state.blink_on;
+                state.next_blink = now + BLINK_INTERVAL;
+                state.window.request_redraw();
+            }
+            wake = Some(wake.map_or(state.next_blink, |at: Instant| at.min(state.next_blink)));
+        }
+        match wake {
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 }
 
@@ -460,13 +475,19 @@ struct State {
     focused: bool,
     blink_on: bool,
     next_blink: Instant,
+    next_animation_frame: Instant,
     title: String,
     /// Glyphs the user typed that are still settling into place.
     settling: Vec<Settling>,
     /// The echo of the key that was sent last.
     pending_echo: Option<PendingEcho>,
-    /// The lagging cursor rectangle while it catches up with the cursor.
-    cursor_trail: Option<CursorTrail>,
+    /// The trail's four corners in cell units, in kitty's order:
+    /// top-right, bottom-right, bottom-left, top-left.
+    trail_corners: [[f32; 2]; 4],
+    /// The corners the trail is easing toward.
+    trail_target: [[f32; 2]; 4],
+    /// Whether the corners are far enough from the cursor to be drawn.
+    trail_rendering: bool,
     /// When the cursor last moved; the dwell gate for starting a trail.
     cursor_settled_at: Instant,
     /// When the trail was last advanced.
@@ -580,11 +601,14 @@ impl State {
             blink_on: true,
             settling: Vec::new(),
             pending_echo: None,
-            cursor_trail: None,
+            trail_corners: [[0.0; 2]; 4],
+            trail_target: [[0.0; 2]; 4],
+            trail_rendering: false,
             cursor_settled_at: Instant::now(),
             trail_updated_at: Instant::now(),
             last_cursor: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
+            next_animation_frame: Instant::now(),
             title: String::new(),
         })
     }
@@ -610,7 +634,9 @@ impl State {
         let (cols, rows) = compute_grid(size, &self.fonts, self.padding);
         if cols != self.cols() || rows != self.rows() {
             self.term.resize(cols, rows);
-            self.cursor_trail = None;
+            self.trail_corners = [[0.0; 2]; 4];
+            self.trail_target = [[0.0; 2]; 4];
+            self.trail_rendering = false;
             self.last_cursor = None;
             if let Some(pty) = &mut self.pty
                 && let Err(error) = pty.resize(cols as u16, rows as u16)
@@ -784,71 +810,104 @@ impl State {
         }
     }
 
-    /// Follow the cursor with a lagging rectangle, kitty style.
+    /// Follow the cursor with a trail, kitty style.
     ///
-    /// A trail only starts when the cursor has rested in one place and then
-    /// jumps far enough, so the constant cursor hopping of a TUI repaint never
-    /// smears. Once started, the trail keeps following short moves until it
-    /// catches up with the cursor.
+    /// The trail is the cursor's own shape, stretched from where the cursor
+    /// was to where it is now and eased into place corner by corner. Its
+    /// target only follows a cursor that rested in one place, so the constant
+    /// cursor hopping of a TUI repaint never smears.
     fn update_cursor_trail(&mut self) {
         let now = Instant::now();
         let state = self.term.state();
-        let current = if state.modes.cursor_visible && state.scroll_offset == 0 {
-            state.cursor_position()
-        } else {
-            None
-        };
+        let current = state
+            .modes
+            .cursor_visible
+            .then(|| state.cursor_position())
+            .flatten();
         let Some(current) = current else {
-            self.cursor_trail = None;
+            self.trail_rendering = false;
             self.last_cursor = None;
             return;
         };
 
-        match self.last_cursor {
-            None => {
-                self.last_cursor = Some(current);
-                self.cursor_settled_at = now;
-            }
-            Some(previous) if previous != current => {
-                let rested = now.saturating_duration_since(self.cursor_settled_at);
-                let threshold = self.config.cursor_trail_start_threshold;
-                // A trail that is already running keeps following the cursor
-                // without re-checking the gates, as in kitty.
-                let running = self.cursor_trail.is_some();
-                if !running
-                    && self.config.cursor_trail > 0
-                    && rested >= Duration::from_millis(self.config.cursor_trail)
-                    && should_trail(previous, current, threshold)
-                {
-                    self.cursor_trail = Some(CursorTrail {
-                        x: previous.0 as f32,
-                        y: previous.1 as f32,
-                    });
-                    self.trail_updated_at = now;
-                }
-                self.last_cursor = Some(current);
-                self.cursor_settled_at = now;
-            }
-            Some(_) => {}
+        let target = self.cursor_corners(current.0, current.1);
+        if self.config.cursor_trail == 0 {
+            self.trail_corners = target;
+            self.trail_target = target;
+            self.trail_rendering = false;
+            self.last_cursor = Some(current);
+            self.cursor_settled_at = now;
+            return;
         }
 
-        let Some(mut trail) = self.cursor_trail else {
-            return;
-        };
+        // The target only moves once the cursor has rested long enough.
+        let mut target_updated = false;
+        if self.last_cursor != Some(current) {
+            let first = self.last_cursor.is_none();
+            let rested = now.saturating_duration_since(self.cursor_settled_at);
+            self.cursor_settled_at = now;
+            self.last_cursor = Some(current);
+            if first {
+                // Nothing to animate from on the first sight of the cursor.
+                self.trail_corners = target;
+                self.trail_target = target;
+            } else if rested >= Duration::from_millis(self.config.cursor_trail) {
+                target_updated = target != self.trail_target;
+                self.trail_target = target;
+            }
+        }
+
+        // The previous frame may be long gone while the terminal was idle, so
+        // a trail always starts from its full stretch instead of jumping most
+        // of the way in its first step.
         let dt = now
             .saturating_duration_since(self.trail_updated_at)
             .as_secs_f32();
-        let target = (current.0 as f32, current.1 as f32);
-        let distance = (target.0 - trail.x).hypot(target.1 - trail.y);
-        // Half a cell away is close enough: the real cursor covers the rest.
-        if distance < 0.5 {
-            self.cursor_trail = None;
+        let dt = if target_updated && !self.trail_rendering {
+            0.0
+        } else {
+            dt
+        };
+        self.trail_updated_at = now;
+
+        // A jump that starts no trail snaps the corners to the cursor, so
+        // nothing is left behind. A running trail keeps following small
+        // moves, exactly as in kitty.
+        let threshold = self.config.cursor_trail_start_threshold as f32;
+        // The right edge and top edge of the cursor, as in kitty.
+        let dx = (self.trail_corners[0][0] - target[0][0]).abs().round();
+        let dy = (self.trail_corners[0][1] - target[0][1]).abs().round();
+        if target_updated && !self.trail_rendering && dx <= threshold && dy <= threshold {
+            self.trail_corners = self.trail_target;
+            self.trail_rendering = false;
             return;
         }
-        let [fast, slow] = self.config.cursor_trail_decay;
-        advance_trail(&mut trail, target, dt, trail_decay(distance, fast, slow));
-        self.cursor_trail = Some(trail);
-        self.trail_updated_at = now;
+
+        if target_updated || self.trail_rendering {
+            let [fast, slow] = self.config.cursor_trail_decay;
+            ease_trail(&mut self.trail_corners, &self.trail_target, dt, fast, slow);
+        }
+        // Half a cell away is close enough: the cursor covers the rest.
+        self.trail_rendering =
+            self.trail_corners
+                .iter()
+                .zip(self.trail_target)
+                .any(|(corner, target)| {
+                    (corner[0] - target[0]).abs() >= 0.5 || (corner[1] - target[1]).abs() >= 0.5
+                });
+    }
+
+    /// The cursor shape as four corners in cell units, in kitty's order:
+    /// top-right, bottom-right, bottom-left, top-left.
+    fn cursor_corners(&self, col: usize, row: usize) -> [[f32; 2]; 4] {
+        let metrics = self.fonts.metrics();
+        let (x, y) = (col as f32, row as f32);
+        let (right, bottom) = match self.term.state().modes.cursor_style {
+            CursorStyle::Block => (x + 1.0, y + 1.0),
+            CursorStyle::Beam => (x + 2.0 / metrics.width, y + 1.0),
+            CursorStyle::Underline => (x + 1.0, y + 1.0 - 2.0 / metrics.height),
+        };
+        [[right, y], [right, bottom], [x, bottom], [x, y]]
     }
 
     /// Start the settle animation for one cell, replacing an older one so a
@@ -941,7 +1000,9 @@ impl State {
                     text: bar_text.as_str(),
                 }),
                 settling: &self.settling,
-                cursor_trail: self.cursor_trail,
+                cursor_trail: self.trail_rendering.then_some(CursorTrail {
+                    corners: self.trail_corners,
+                }),
             };
             self.frame_builder.build(
                 &mut self.fonts,
@@ -974,10 +1035,6 @@ impl State {
             self.perf_frames = 0;
             self.perf_build = Duration::ZERO;
             self.perf_render = Duration::ZERO;
-        }
-
-        if self.pty_pending || !self.settling.is_empty() || self.cursor_trail.is_some() {
-            self.window.request_redraw();
         }
 
         if let Err(error) = render_result {
@@ -1500,25 +1557,53 @@ fn echoed_glyphs(pending: &PendingEcho, grid: &Grid) -> Vec<(usize, char)> {
     }
 }
 
-/// Whether a cursor jump is far enough to start a trail. Like kitty, a move
-/// that stays within the threshold on both axes is skipped.
-fn should_trail(from: (usize, usize), to: (usize, usize), threshold: usize) -> bool {
-    from.0.abs_diff(to.0) > threshold || from.1.abs_diff(to.1) > threshold
-}
+/// Ease the trail's corners toward the cursor, as kitty does.
+///
+/// Every corner closes a fixed fraction of its distance per frame, so the
+/// motion is an exponential ease-out. The decay time of each corner depends
+/// on how much it leads the movement: the leading edge races ahead and the
+/// trailing edge catches up, which is what stretches the shape into a trail.
+fn ease_trail(corners: &mut [[f32; 2]; 4], target: &[[f32; 2]; 4], dt: f32, fast: f32, slow: f32) {
+    let center = [
+        (target[0][0] + target[2][0]) * 0.5,
+        (target[0][1] + target[2][1]) * 0.5,
+    ];
+    let diagonal = ((target[0][0] - target[2][0]).powi(2) + (target[0][1] - target[2][1]).powi(2))
+        .sqrt()
+        * 0.5;
+    if diagonal <= f32::EPSILON {
+        *corners = *target;
+        return;
+    }
 
-/// Decay time for a jump of `distance` cells: quick for a short hop, slower
-/// for a long one, so a far jump visibly zooms across the screen.
-fn trail_decay(distance: f32, fast: f32, slow: f32) -> f32 {
-    fast + (slow - fast) * (distance / 24.0).min(1.0)
-}
-
-/// One exponential ease-out step of the trail toward the cursor. Each frame
-/// closes the same fraction of the remaining distance, which is the same
-/// decay kitty uses for its cursor corners.
-fn advance_trail(trail: &mut CursorTrail, target: (f32, f32), dt: f32, decay: f32) {
-    let step = 1.0 - (-10.0 * dt / decay).exp2();
-    trail.x += (target.0 - trail.x) * step;
-    trail.y += (target.1 - trail.y) * step;
+    let mut delta = [[0.0f32; 2]; 4];
+    let mut dot = [0.0f32; 4];
+    for i in 0..4 {
+        delta[i] = [target[i][0] - corners[i][0], target[i][1] - corners[i][1]];
+        let length = (delta[i][0].powi(2) + delta[i][1].powi(2)).sqrt();
+        if length < 1e-6 {
+            continue;
+        }
+        dot[i] = (delta[i][0] * (target[i][0] - center[0])
+            + delta[i][1] * (target[i][1] - center[1]))
+            / diagonal
+            / length;
+    }
+    let min = dot.iter().copied().fold(f32::MAX, f32::min);
+    let max = dot.iter().copied().fold(f32::MIN, f32::max);
+    for i in 0..4 {
+        if delta[i] == [0.0, 0.0] {
+            continue;
+        }
+        let decay = if min == max {
+            slow
+        } else {
+            slow + (fast - slow) * (dot[i] - min) / (max - min)
+        };
+        let step = 1.0 - (-10.0 * dt / decay).exp2();
+        corners[i][0] += delta[i][0] * step;
+        corners[i][1] += delta[i][1] * step;
+    }
 }
 
 /// The single printable character a key event types into the terminal.
@@ -1564,10 +1649,7 @@ fn shell_quote(text: &str) -> String {
 mod tests {
     #[cfg(unix)]
     use super::track_alt_owner;
-    use super::{
-        CursorTrail, PendingEcho, advance_trail, echoed_glyphs, shell_quote, should_trail,
-        trail_decay, typed_char,
-    };
+    use super::{PendingEcho, ease_trail, echoed_glyphs, shell_quote, typed_char};
     use std::time::Instant;
     use winit::keyboard::ModifiersState;
     use witty_core::term::Terminal;
@@ -1695,35 +1777,45 @@ mod tests {
         assert!(echoed_glyphs(&ctrl_c, term.state().active_grid()).is_empty());
     }
 
-    #[test]
-    fn only_jumps_past_the_threshold_trail() {
-        // Like kitty: a move within the threshold on both axes is skipped.
-        assert!(!should_trail((0, 0), (1, 0), 2));
-        assert!(!should_trail((0, 0), (0, 2), 2));
-        assert!(!should_trail((0, 0), (2, 2), 2));
-        assert!(should_trail((0, 0), (3, 0), 2));
-        assert!(should_trail((0, 0), (0, 3), 2));
+    fn rect(left: f32, top: f32) -> [[f32; 2]; 4] {
+        [
+            [left + 1.0, top],
+            [left + 1.0, top + 1.0],
+            [left, top + 1.0],
+            [left, top],
+        ]
     }
 
     #[test]
-    fn a_trail_eases_toward_the_cursor() {
-        let mut trail = CursorTrail { x: 0.0, y: 0.0 };
+    fn the_leading_edge_of_a_trail_moves_faster() {
+        // A jump to the right: the right edge leads and the left one trails.
+        let mut corners = rect(0.0, 0.0);
+        let target = rect(10.0, 0.0);
+        ease_trail(&mut corners, &target, 0.016, 0.1, 0.4);
+        assert!(corners[0][0] > corners[3][0] + 2.0);
+        assert!(corners[0][0] > 0.0 && corners[0][0] < 11.0);
+        assert_eq!(corners[0][1], 0.0);
+        assert_eq!(corners[2][1], 1.0);
+    }
+
+    #[test]
+    fn a_corner_at_rest_does_not_move() {
+        let mut corners = rect(0.0, 0.0);
+        let target = rect(0.0, 0.0);
+        ease_trail(&mut corners, &target, 0.016, 0.1, 0.4);
+        assert_eq!(corners, rect(0.0, 0.0));
+    }
+
+    #[test]
+    fn a_trail_keeps_closing_the_same_fraction() {
+        // Corner 0 leads a rightward jump, so it takes the fast decay.
+        let mut corners = rect(0.0, 0.0);
+        let target = rect(10.0, 0.0);
         let step = 1.0 - (-10.0f32 * 0.016 / 0.1).exp2();
-        advance_trail(&mut trail, (10.0, 0.0), 0.016, 0.1);
-        assert!(trail.x > 5.0 && trail.x < 10.0);
-        // Each step closes the same fraction of what is left.
-        let left = 10.0 - trail.x;
-        advance_trail(&mut trail, (10.0, 0.0), 0.016, 0.1);
-        assert!(((10.0 - trail.x) - left * (1.0 - step)).abs() < 1e-4);
-        assert_eq!(trail.y, 0.0);
-    }
-
-    #[test]
-    fn a_long_jump_has_a_slower_decay() {
-        let fast = trail_decay(1.0, 0.1, 0.4);
-        let slow = trail_decay(100.0, 0.1, 0.4);
-        assert!((fast - 0.1 - 0.3 / 24.0).abs() < 1e-6);
-        assert_eq!(slow, 0.4);
+        ease_trail(&mut corners, &target, 0.016, 0.1, 0.4);
+        let left = 11.0 - corners[0][0];
+        ease_trail(&mut corners, &target, 0.016, 0.1, 0.4);
+        assert!(((11.0 - corners[0][0]) - left * (1.0 - step)).abs() < 1e-3);
     }
 
     #[test]

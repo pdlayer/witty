@@ -6,7 +6,7 @@ use std::sync::Arc;
 use softbuffer::{Context, SoftBufferError, Surface};
 use winit::window::Window;
 
-use crate::frame::{Frame, Quad};
+use crate::frame::{Frame, Quad, TrailQuad};
 use witty_font::Atlas;
 
 pub struct CpuRenderer {
@@ -46,6 +46,9 @@ impl CpuRenderer {
         let pixels: &mut [u32] = &mut buffer;
         for quad in &frame.quads {
             draw_quad(pixels, stride, width, height, quad, atlas);
+        }
+        if let Some(trail) = &frame.trail {
+            draw_trail(pixels, stride, width, height, trail);
         }
         buffer.present()?;
         Ok(())
@@ -119,4 +122,62 @@ fn draw_quad(
             pixels[row + x as usize] = pack([out_r, out_g, out_b, 1.0]);
         }
     }
+}
+
+/// Fill the trail quad scanline by scanline. The shape is convex in practice,
+/// so the leftmost and rightmost edge crossings bound each row.
+fn draw_trail(pixels: &mut [u32], stride: usize, width: u32, height: u32, trail: &TrailQuad) {
+    let corners = trail.corners;
+    let top = corners
+        .iter()
+        .map(|point| point[1])
+        .fold(f32::MAX, f32::min)
+        .max(0.0);
+    let bottom = corners
+        .iter()
+        .map(|point| point[1])
+        .fold(f32::MIN, f32::max)
+        .min(height as f32);
+    for y in top.floor() as usize..bottom.ceil().max(0.0) as usize {
+        if y >= height as usize {
+            break;
+        }
+        let scan = y as f32 + 0.5;
+        let mut left = f32::MAX;
+        let mut right = f32::MIN;
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            let crosses = (a[1] <= scan) != (b[1] <= scan);
+            if !crosses || a[1] == b[1] {
+                continue;
+            }
+            let x = a[0] + (scan - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+            left = left.min(x);
+            right = right.max(x);
+        }
+        if left > right {
+            continue;
+        }
+        let x0 = left.max(0.0) as usize;
+        let x1 = (right.min(width as f32) as usize).min(width as usize);
+        for x in x0..x1 {
+            blend(pixels, y * stride + x, trail.color);
+        }
+    }
+}
+
+fn blend(pixels: &mut [u32], index: usize, color: [f32; 4]) {
+    let a = color[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let dst = pixels[index];
+    let dr = ((dst >> 16) & 0xff) as f32 / 255.0;
+    let dg = ((dst >> 8) & 0xff) as f32 / 255.0;
+    let db = (dst & 0xff) as f32 / 255.0;
+    let r = color[0].clamp(0.0, 1.0) * a + dr * (1.0 - a);
+    let g = color[1].clamp(0.0, 1.0) * a + dg * (1.0 - a);
+    let b = color[2].clamp(0.0, 1.0) * a + db * (1.0 - a);
+    pixels[index] = pack([r, g, b, 1.0]);
 }

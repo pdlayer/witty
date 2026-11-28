@@ -21,12 +21,23 @@ const SETTLE_RISE: f32 = 1.0;
 /// How transparent a settling glyph is when it first appears.
 const SETTLE_FADE: f32 = 0.55;
 
-/// A cursor rectangle that lags behind the real cursor and eases into it.
+/// The cursor trail: a quad that starts as the cursor's old rectangle and
+/// eases into the cursor's new one.
+///
+/// Corners are in cell units, in the same order kitty uses:
+/// top-right, bottom-right, bottom-left, top-left.
 #[derive(Clone, Copy, Debug)]
 pub struct CursorTrail {
-    /// Top-left corner in cell units; fractional while the trail is moving.
-    pub x: f32,
-    pub y: f32,
+    pub corners: [[f32; 2]; 4],
+}
+
+/// A cursor trail in pixels, drawn on top of the cells.
+#[derive(Clone, Copy, Debug)]
+pub struct TrailQuad {
+    pub corners: [[f32; 2]; 4],
+    /// Atlas coordinates of the solid white texel.
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
 }
 
 /// A glyph the user just typed that is settling into place.
@@ -66,6 +77,8 @@ pub struct Frame {
     pub height: u32,
     pub clear: [f32; 4],
     pub quads: Vec<Quad>,
+    /// Drawn after every quad, so the trail sweeps over the text.
+    pub trail: Option<TrailQuad>,
 }
 
 /// Selection in absolute history coordinates. Both ends are inclusive.
@@ -123,7 +136,7 @@ pub struct FrameOptions<'a> {
     pub preedit: Option<&'a str>,
     pub search: Option<SearchBar<'a>>,
     pub settling: &'a [Settling],
-    /// The lagging cursor rectangle, drawn in the cursor shape.
+    /// The cursor trail, drawn over the cells while it catches up.
     pub cursor_trail: Option<CursorTrail>,
 }
 
@@ -202,6 +215,7 @@ impl FrameBuilder {
             height,
             clear: rgba(palette.background),
             quads: Vec::with_capacity(grid.cols * grid.rows),
+            trail: None,
         };
 
         let visible_start = term.visible_start();
@@ -417,15 +431,20 @@ impl FrameBuilder {
             white_uv,
         };
 
-        // A cursor that jumps far leaves a lagging rectangle that eases back
-        // into place, so the move reads as movement instead of a teleport.
-        if let Some(trail) = opts.cursor_trail
-            && trail.x > -1.0
-            && trail.y > -1.0
-            && trail.x < grid.cols as f32
-            && trail.y < grid.rows as f32
-        {
-            cursor_shape.push(&mut frame, trail.x, trail.y, cursor_style, cursor_color);
+        // A cursor that jumps far leaves a stretched quad behind it that eases
+        // back into the cursor, so the move reads as movement instead of a
+        // teleport. It is drawn in the cursor color, over the text.
+        if let Some(trail) = opts.cursor_trail {
+            frame.trail = Some(TrailQuad {
+                corners: trail.corners.map(|[x, y]| {
+                    [
+                        opts.padding[0] + x * metrics.width,
+                        opts.padding[1] + y * metrics.height,
+                    ]
+                }),
+                uv: white_uv,
+                color: cursor_color,
+            });
         }
 
         // A block cursor is painted with the cell background; the other shapes
@@ -597,7 +616,7 @@ fn push_solid(
     );
 }
 
-/// Cursor geometry, shared by the cursor and its fading trail.
+/// Cursor geometry.
 struct CursorShape<'a> {
     metrics: &'a CellMetrics,
     padding: [f32; 2],
