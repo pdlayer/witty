@@ -36,6 +36,8 @@ impl PtySession {
         args: &[String],
         cols: u16,
         rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, PtyError> {
         let pty_system = native_pty_system();
@@ -43,8 +45,8 @@ impl PtySession {
             .openpty(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| PtyError::Other(e.to_string()))?;
 
@@ -145,7 +147,15 @@ impl PtySession {
             .and_then(|pid| u32::try_from(pid).ok())
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), PtyError> {
+    /// Resize the terminal. The pixel size is what programs use to keep
+    /// images at the right aspect ratio, so it has to be exact.
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> Result<(), PtyError> {
         let master = self
             .master
             .as_ref()
@@ -154,8 +164,8 @@ impl PtySession {
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| PtyError::Other(e.to_string()))
     }

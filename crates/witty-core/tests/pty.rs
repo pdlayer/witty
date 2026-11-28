@@ -15,6 +15,8 @@ fn reads_output_and_exit() {
         &["-c".into(), "printf hello".into()],
         80,
         24,
+        0,
+        0,
         move || flag.store(true, Ordering::Release),
     )
     .expect("spawn a pty");
@@ -42,8 +44,16 @@ fn reads_output_and_exit() {
 
 #[test]
 fn dropping_a_flooded_session_does_not_deadlock() {
-    let pty = PtySession::spawn("sh", &["-c".into(), "yes flood".into()], 80, 24, || {})
-        .expect("spawn a pty");
+    let pty = PtySession::spawn(
+        "sh",
+        &["-c".into(), "yes flood".into()],
+        80,
+        24,
+        0,
+        0,
+        || {},
+    )
+    .expect("spawn a pty");
     // Give the reader time to fill the bounded channel and block in `send`.
     std::thread::sleep(Duration::from_millis(300));
 
@@ -63,8 +73,16 @@ fn dropping_a_flooded_session_does_not_deadlock() {
 fn dropping_a_session_with_a_grandchild_does_not_deadlock() {
     // `cat` inherits the slave and keeps it open after `sh` exits, so the
     // reader thread stays blocked in `read`; Drop must not join it.
-    let pty = PtySession::spawn("sh", &["-c".into(), "cat & echo hi".into()], 80, 24, || {})
-        .expect("spawn a pty");
+    let pty = PtySession::spawn(
+        "sh",
+        &["-c".into(), "cat & echo hi".into()],
+        80,
+        24,
+        0,
+        0,
+        || {},
+    )
+    .expect("spawn a pty");
     std::thread::sleep(Duration::from_millis(300));
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();

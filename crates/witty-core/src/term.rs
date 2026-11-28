@@ -999,7 +999,9 @@ impl TerminalState {
                 if intermediates.first() == Some(&b'>') {
                     self.responses.push(b"\x1b[>0;0;0c".to_vec());
                 } else {
-                    self.responses.push(b"\x1b[?1;2c".to_vec());
+                    // Attribute 4 advertises Sixel graphics, which clients
+                    // such as chafa probe for before sending an image.
+                    self.responses.push(b"\x1b[?1;2;4c".to_vec());
                 }
             }
             'd' => {
@@ -1083,7 +1085,28 @@ impl TerminalState {
             // exits.
             's' if intermediates.is_empty() => self.grid_mut().save_cursor(),
             'u' if intermediates.is_empty() => self.grid_mut().restore_cursor(),
-            't' => {}
+            't' => {
+                // Window manipulation queries. Clients use the pixel sizes to
+                // pick an image size that keeps its aspect ratio.
+                let [cell_width, cell_height] = self.cell_size;
+                let grid = self.active_grid();
+                let reply = match first {
+                    // Text area size in pixels.
+                    14 => Some(format!(
+                        "\x1b[4;{};{}t",
+                        grid.rows as u32 * cell_height,
+                        grid.cols as u32 * cell_width
+                    )),
+                    // Cell size in pixels: `CSI 6 ; height ; width t`.
+                    16 => Some(format!("\x1b[6;{cell_height};{cell_width}t")),
+                    // Text area size in cells.
+                    18 => Some(format!("\x1b[8;{};{}t", grid.rows, grid.cols)),
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    self.responses.push(reply.into_bytes());
+                }
+            }
             _ => {}
         }
     }

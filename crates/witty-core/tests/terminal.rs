@@ -713,3 +713,26 @@ fn a_malformed_apc_does_not_swallow_the_next_sequence() {
     term.advance(b"a\x1b_Gi=1\x1b[1;3Hb");
     assert_eq!(text(&term, 0), "a b");
 }
+
+#[test]
+fn advertises_sixel_in_the_primary_device_attributes() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.advance(b"\x1b[c");
+    let response = String::from_utf8(term.take_responses().concat()).unwrap();
+    assert_eq!(response, "\x1b[?1;2;4c");
+}
+
+#[test]
+fn answers_window_manipulation_queries() {
+    let mut term = Terminal::new(80, 24, 100);
+    term.state_mut().set_cell_size(8, 16);
+
+    term.advance(b"\x1b[16t");
+    term.advance(b"\x1b[14t");
+    term.advance(b"\x1b[18t");
+    let responses = term.take_responses().concat();
+    assert_eq!(
+        String::from_utf8(responses).unwrap(),
+        "\x1b[6;16;8t\x1b[4;384;640t\x1b[8;24;80t"
+    );
+}

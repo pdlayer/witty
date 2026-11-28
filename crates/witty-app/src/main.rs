@@ -582,8 +582,9 @@ impl State {
         let mut term = Terminal::new(cols, rows, config.scrollback);
         term.state_mut().palette = config.palette();
         let metrics = fonts.metrics();
-        term.state_mut()
-            .set_cell_size(metrics.width.round() as u32, metrics.height.round() as u32);
+        let cell_width = metrics.width.round().max(1.0) as u32;
+        let cell_height = metrics.height.round().max(1.0) as u32;
+        term.state_mut().set_cell_size(cell_width, cell_height);
 
         let (program, args) = command.unwrap_or_else(|| (config.shell_program(), Vec::new()));
         // Bring the renderer up before the shell starts producing output, so a
@@ -593,9 +594,17 @@ impl State {
         #[cfg(all(unix, not(target_os = "macos")))]
         let dnd = create_dnd(&window, event_loop, proxy.clone());
 
-        let pty = PtySession::spawn(&program, &args, cols as u16, rows as u16, move || {
-            let _ = proxy.send_event(UserEvent::Wake);
-        })
+        let pty = PtySession::spawn(
+            &program,
+            &args,
+            cols as u16,
+            rows as u16,
+            (cols as u32 * cell_width) as u16,
+            (rows as u32 * cell_height) as u16,
+            move || {
+                let _ = proxy.send_event(UserEvent::Wake);
+            },
+        )
         .with_context(|| format!("failed to spawn {program}"))?;
 
         #[cfg(unix)]
@@ -693,17 +702,21 @@ impl State {
         // Sixel and kitty images are laid out in cells, so the terminal needs
         // the current cell size in pixels.
         let metrics = self.fonts.metrics();
-        self.term.state_mut().set_cell_size(
-            metrics.width.round().max(1.0) as u32,
-            metrics.height.round().max(1.0) as u32,
-        );
+        let cell_width = metrics.width.round().max(1.0) as u32;
+        let cell_height = metrics.height.round().max(1.0) as u32;
+        self.term.state_mut().set_cell_size(cell_width, cell_height);
 
         let (cols, rows) = compute_grid(size, &self.fonts, self.padding);
         if cols != self.cols() || rows != self.rows() {
             self.term.resize(cols, rows);
             self.trail.reset();
             if let Some(pty) = &mut self.pty
-                && let Err(error) = pty.resize(cols as u16, rows as u16)
+                && let Err(error) = pty.resize(
+                    cols as u16,
+                    rows as u16,
+                    (cols as u32 * cell_width) as u16,
+                    (rows as u32 * cell_height) as u16,
+                )
             {
                 warn!("failed to resize pty: {error}");
             }
