@@ -524,7 +524,8 @@ struct State {
     next_drag_scroll: Instant,
     selecting: bool,
     mouse_pos: PhysicalPosition<f64>,
-    mouse_down: bool,
+    /// The SGR code of the button held down, if any.
+    mouse_button_down: Option<u8>,
     modifiers: ModifiersState,
     preedit: Option<String>,
     search: SearchState,
@@ -648,7 +649,7 @@ impl State {
             next_drag_scroll: Instant::now(),
             selecting: false,
             mouse_pos: PhysicalPosition::new(0.0, 0.0),
-            mouse_down: false,
+            mouse_button_down: None,
             modifiers: ModifiersState::empty(),
             preedit: None,
             search: SearchState::default(),
@@ -1455,13 +1456,9 @@ impl State {
         }
 
         let mode = self.term.state().modes.mouse_mode;
-        let (report, button) = match mode {
-            MouseMode::Off | MouseMode::Click => (false, 0),
-            MouseMode::Drag => (self.mouse_down, 0),
-            // Motion reports use button code 3 ("no button"), not 0.
-            MouseMode::Motion => (true, 3),
-        };
-        if report && !self.modifiers.shift_key() {
+        if let Some(button) = motion_report(mode, self.mouse_button_down)
+            && !self.modifiers.shift_key()
+        {
             self.report_mouse(button, true, true);
         }
     }
@@ -1469,19 +1466,17 @@ impl State {
     fn mouse_button(&mut self, element: ElementState, button: MouseButton) {
         debug!(?element, ?button, "mouse button");
         let pressed = element == ElementState::Pressed;
-        if button == MouseButton::Left {
-            self.mouse_down = pressed;
-        }
+        let code = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return,
+        };
+        self.mouse_button_down = if pressed { Some(code) } else { None };
 
         let mode = self.term.state().modes.mouse_mode;
         let shift = self.modifiers.shift_key();
         if mode != MouseMode::Off && !shift {
-            let code = match button {
-                MouseButton::Left => 0,
-                MouseButton::Middle => 1,
-                MouseButton::Right => 2,
-                _ => return,
-            };
             self.report_mouse(code, pressed, false);
             return;
         }
@@ -1782,6 +1777,22 @@ fn word_cell(line: RowRef<'_>, x: usize, cols: usize) -> bool {
 /// motion is an exponential ease-out. The decay time of each corner depends
 /// on how much it leads the movement: the leading edge races ahead and the
 /// trailing edge catches up, which is what stretches the shape into a trail.
+/// The button code for a motion report, or `None` when the mode does not
+/// report motion.
+///
+/// Button 3 means "no button held". While a button is down its own code is
+/// reported instead, which is how applications tell a drag from a hover and
+/// extend their own selection.
+fn motion_report(mode: MouseMode, held: Option<u8>) -> Option<u8> {
+    match mode {
+        MouseMode::Off | MouseMode::Click => None,
+        // 1002 reports motion only while a button is held.
+        MouseMode::Drag => held,
+        // 1003 reports all motion.
+        MouseMode::Motion => Some(held.unwrap_or(3)),
+    }
+}
+
 /// The cursor trail's state, advanced once per frame.
 ///
 /// The trail is the cursor's own shape, stretched from where the cursor was
@@ -2038,7 +2049,7 @@ mod tests {
     use super::track_alt_owner;
     use super::{
         PendingEcho, TrailSettings, TrailState, ease_trail, echoed_glyphs, line_selection,
-        shell_quote, typed_char, word_selection,
+        motion_report, shell_quote, typed_char, word_selection,
     };
     use std::time::{Duration, Instant};
     use winit::keyboard::ModifiersState;
@@ -2232,6 +2243,20 @@ mod tests {
         threshold: 2,
         decay: [0.1, 0.4],
     };
+
+    #[test]
+    fn a_drag_reports_the_held_button() {
+        use witty_core::term::MouseMode::*;
+        // 1003 reports all motion: a hover has no button, a drag has one.
+        assert_eq!(motion_report(Motion, None), Some(3));
+        assert_eq!(motion_report(Motion, Some(0)), Some(0));
+        // 1002 reports motion only while a button is held.
+        assert_eq!(motion_report(Drag, None), None);
+        assert_eq!(motion_report(Drag, Some(0)), Some(0));
+        // 1000 reports clicks only.
+        assert_eq!(motion_report(Click, Some(0)), None);
+        assert_eq!(motion_report(Off, Some(0)), None);
+    }
 
     #[test]
     fn a_jump_after_a_rest_trails_from_the_old_position() {
