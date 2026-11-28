@@ -15,7 +15,6 @@ A fast, native, GPU-based terminal emulator for Linux.
 - [Architecture](#architecture)
 - [Performance](#performance)
 - [Testing](#testing)
-- [Roadmap](#roadmap)
 - [License](#license)
 
 ## Features
@@ -91,9 +90,14 @@ witty                          # start the configured shell
 witty -e htop                  # run a command instead of the shell
 witty -e sh -c 'echo hello'    # ...with arguments
 witty config                   # edit settings in a TUI
+witty --perf                   # print latency and frame-time samples
 witty --help
 witty --version
 ```
+
+`--perf` writes p50 and p99 of frame build, render and interval times, plus
+key-to-first-response latency, to stderr every two seconds. Frame intervals
+longer than 250 ms count as idle.
 
 ### Environment variables
 
@@ -258,10 +262,6 @@ For a quick parser throughput check:
 ```sh
 cargo run --release -p witty-core --example parse_bench -- /path/to/text
 ```
-
-## Roadmap
-
-- Input-latency and sustained-frame-time measurements at high refresh rates
 
 ## License
 
