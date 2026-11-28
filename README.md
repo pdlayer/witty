@@ -20,6 +20,11 @@ renderer when Vulkan is not available.
   the cells they replace, so general-purpose fonts stay grid-aligned
 - IME support through winit, including a preedit overlay
 - Mouse reporting (X10 and SGR), bracketed paste, focus/alt-screen modes
+- Double-click selects a word, triple-click selects a line; dragging past the
+  edge scrolls
+- Synchronized output (`CSI ? 2026`), so full-screen apps never show a
+  half-drawn frame
+- The wheel scrolls pagers and editors on the alternate screen (`CSI ? 1007`)
 - Themes and a broad JSONC config
 - `witty config`: a TUI settings editor — no GUI needed
 - CPU-side text layout shared by both renderers, so the fallback looks
@@ -151,7 +156,8 @@ because that is what the alias points to.
 | `Shift+PageUp` / `Shift+PageDown` | Scroll the view |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | Jump to the top / bottom |
 | Mouse drag | Select text |
-| Mouse wheel | Scroll (or report to the application in mouse mode) |
+| Double / triple click | Select the word / line |
+| Mouse wheel | Scroll, report to the application in mouse mode, or send arrow keys to an alternate-screen app |
 
 Inside search: type to filter, `Enter` / `Shift+Enter` (or the arrow keys)
 to move between matches, `Esc` to close.

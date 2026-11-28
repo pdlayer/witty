@@ -48,6 +48,22 @@ fn only_explicit_placements_count_as_positioning() {
 }
 
 #[test]
+fn tracks_sync_output_and_alternate_scroll_modes() {
+    let mut term = Terminal::new(20, 5, 100);
+    // Alternate scrolling is on by default, as in foot and xterm.
+    assert!(term.state().modes.alternate_scroll);
+    assert!(!term.state().modes.sync_output);
+
+    term.advance(b"\x1b[?1007l\x1b[?2026h");
+    assert!(!term.state().modes.alternate_scroll);
+    assert!(term.state().modes.sync_output);
+
+    term.advance(b"\x1b[?1007h\x1b[?2026l");
+    assert!(term.state().modes.alternate_scroll);
+    assert!(!term.state().modes.sync_output);
+}
+
+#[test]
 fn applies_sgr_attributes_and_colors() {
     let mut term = Terminal::new(20, 2, 100);
     term.advance(b"\x1b[1;31mred\x1b[0m plain");

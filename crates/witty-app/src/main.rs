@@ -23,7 +23,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
-use witty_core::grid::Grid;
+use witty_core::grid::{Grid, RowRef};
 use witty_core::pty::{PtyEvent, PtySession};
 use witty_core::term::{CursorStyle, MouseEncoding, MouseMode, Terminal};
 use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
@@ -40,6 +40,14 @@ use crate::selection::selection_text;
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// Animation frame interval while a trail or a settling glyph is moving.
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(8);
+/// How long a synchronized update may hold the screen before the frame is
+/// shown anyway, so a client that dies mid-update cannot freeze the window.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(1000);
+/// How close in time and space two clicks must be to count as one gesture.
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const MULTI_CLICK_DISTANCE: f64 = 4.0;
+/// How often the view scrolls while a selection is dragged past an edge.
+const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(40);
 /// How long a typed character may take to come back from the shell before its
 /// pending echo is forgotten.
 const ECHO_TIMEOUT: Duration = Duration::from_millis(250);
@@ -60,6 +68,14 @@ struct PendingEcho {
     ch: Option<char>,
     /// Contents of the two cells at the cursor before a control key.
     before: [char; 2],
+}
+
+/// What a mouse drag selects, decided by how many clicks started it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectMode {
+    Char,
+    Word,
+    Line,
 }
 
 #[derive(Debug)]
@@ -320,6 +336,28 @@ impl ApplicationHandler<UserEvent> for App {
             }
             wake = Some(state.next_animation_frame);
         }
+        // A synchronized update that never ends must still get a frame once
+        // the timeout passes.
+        if let Some(started) = state.sync_started_at
+            && !state.sync_expired
+        {
+            let due = started + SYNC_TIMEOUT;
+            if now >= due {
+                state.window.request_redraw();
+            } else {
+                wake = Some(wake.map_or(due, |at: Instant| at.min(due)));
+            }
+        }
+        // Keep scrolling while a selection is dragged past an edge.
+        if state.selecting && state.drag_scroll != 0 {
+            if now >= state.next_drag_scroll {
+                state.drag_scroll_step();
+                state.next_drag_scroll = now + DRAG_SCROLL_INTERVAL;
+            }
+            wake = Some(wake.map_or(state.next_drag_scroll, |at: Instant| {
+                at.min(state.next_drag_scroll)
+            }));
+        }
         // A trail waits for the cursor to settle after an explicit placement;
         // wake up when that wait is over instead of delaying the trail until
         // the next keypress.
@@ -474,6 +512,16 @@ struct State {
     pty_activity: bool,
     exit_requested: bool,
     selection: Option<Selection>,
+    /// The granularity of the selection and the cell it started from.
+    select_mode: SelectMode,
+    select_anchor: (usize, usize),
+    /// The last left click, for recognizing double and triple clicks.
+    last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    click_count: u8,
+    /// Which way the view scrolls while the pointer is past an edge during a
+    /// selection drag, and when it should scroll next.
+    drag_scroll: i32,
+    next_drag_scroll: Instant,
     selecting: bool,
     mouse_pos: PhysicalPosition<f64>,
     mouse_down: bool,
@@ -487,6 +535,10 @@ struct State {
     blink_on: bool,
     next_blink: Instant,
     next_animation_frame: Instant,
+    /// When the current synchronized update started, if one is in progress.
+    sync_started_at: Option<Instant>,
+    /// The update outlived `SYNC_TIMEOUT`; frames are shown until it ends.
+    sync_expired: bool,
     title: String,
     /// Glyphs the user typed that are still settling into place.
     settling: Vec<Settling>,
@@ -606,6 +658,12 @@ impl State {
             pty_activity: false,
             exit_requested: false,
             selection: None,
+            select_mode: SelectMode::Char,
+            select_anchor: (0, 0),
+            last_click: None,
+            click_count: 0,
+            drag_scroll: 0,
+            next_drag_scroll: Instant::now(),
             selecting: false,
             mouse_pos: PhysicalPosition::new(0.0, 0.0),
             mouse_down: false,
@@ -629,6 +687,8 @@ impl State {
             last_cursor: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
             next_animation_frame: Instant::now(),
+            sync_started_at: None,
+            sync_expired: false,
             title: String::new(),
         })
     }
@@ -1015,6 +1075,23 @@ impl State {
             self.drain_pty();
         }
 
+        // A synchronized update is meant to be shown as a whole: keep the
+        // last presented frame on screen until the client ends the update,
+        // unless it holds it too long.
+        let now = Instant::now();
+        if self.term.state().modes.sync_output {
+            let started = *self.sync_started_at.get_or_insert(now);
+            if !self.sync_expired && now.saturating_duration_since(started) >= SYNC_TIMEOUT {
+                self.sync_expired = true;
+            }
+            if !self.sync_expired {
+                return;
+            }
+        } else {
+            self.sync_started_at = None;
+            self.sync_expired = false;
+        }
+
         if self.search_stale && !self.pty_pending && self.search.active {
             self.refresh_search();
         }
@@ -1399,18 +1476,99 @@ impl State {
         (self.term.state().visible_start() + row, col)
     }
 
+    /// Update the selection while dragging, extending it by characters,
+    /// words or whole lines depending on how the drag started.
+    fn drag_select(&mut self, position: PhysicalPosition<f64>) {
+        let height = self.window.inner_size().height as f32;
+        let top = self.padding;
+        let bottom = (height - self.padding).max(top + 1.0);
+        self.drag_scroll = if position.y < top as f64 {
+            1
+        } else if position.y > bottom as f64 {
+            -1
+        } else {
+            0
+        };
+        let cell = self.history_cell(position);
+        self.update_selection(cell);
+    }
+
+    fn update_selection(&mut self, cell: (usize, usize)) {
+        let selection = match self.select_mode {
+            SelectMode::Char => Selection {
+                start: self.select_anchor,
+                end: cell,
+            },
+            SelectMode::Word => {
+                let anchor = self.word_range(self.select_anchor.0, self.select_anchor.1);
+                let current = self.word_range(cell.0, cell.1);
+                if anchor.start <= current.start {
+                    Selection {
+                        start: anchor.start,
+                        end: current.end,
+                    }
+                } else {
+                    Selection {
+                        start: current.start,
+                        end: anchor.end,
+                    }
+                }
+            }
+            SelectMode::Line => {
+                let (first, last) = if self.select_anchor.0 <= cell.0 {
+                    (self.select_anchor.0, cell.0)
+                } else {
+                    (cell.0, self.select_anchor.0)
+                };
+                let start = (first, self.line_range(first).start.1);
+                let end = (last, self.line_range(last).end.1);
+                Selection { start, end }
+            }
+        };
+        if self.selection != Some(selection) {
+            self.selection = Some(selection);
+            self.window.request_redraw();
+        }
+    }
+
+    /// Scroll one line while the pointer is held past the top or bottom edge.
+    fn drag_scroll_step(&mut self) {
+        if !self.selecting || self.drag_scroll == 0 {
+            return;
+        }
+        self.scroll_view(self.drag_scroll as isize);
+        let cell = self.history_cell(self.mouse_pos);
+        self.update_selection(cell);
+    }
+
+    /// The word under a cell, using kitty's word characters.
+    fn word_range(&self, row: usize, col: usize) -> Selection {
+        match self.term.state().history_row(row) {
+            Some(line) => word_selection(line, row, col, self.cols()),
+            None => Selection {
+                start: (row, col),
+                end: (row, col),
+            },
+        }
+    }
+
+    /// The text range of a line, trimmed like kitty's triple click.
+    fn line_range(&self, row: usize) -> Selection {
+        match self.term.state().history_row(row) {
+            Some(line) => line_selection(line, row, self.cols()),
+            None => Selection {
+                start: (row, 0),
+                end: (row, 0),
+            },
+        }
+    }
+
     fn cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         debug!(x = position.x, y = position.y, "cursor moved");
         self.mouse_pos = position;
 
         if self.selecting {
-            let cell = self.history_cell(position);
-            if let Some(selection) = self.selection.as_mut()
-                && selection.end != cell
-            {
-                selection.end = cell;
-                self.window.request_redraw();
-            }
+            self.drag_select(position);
             return;
         }
 
@@ -1448,19 +1606,48 @@ impl State {
 
         match (button, pressed) {
             (MouseButton::Left, true) => {
-                let cell = self.history_cell(self.mouse_pos);
-                self.selection = Some(Selection {
-                    start: cell,
-                    end: cell,
+                let now = Instant::now();
+                let repeated = self.last_click.is_some_and(|(at, position)| {
+                    now.saturating_duration_since(at) <= MULTI_CLICK_INTERVAL
+                        && (self.mouse_pos.x - position.x).abs() <= MULTI_CLICK_DISTANCE
+                        && (self.mouse_pos.y - position.y).abs() <= MULTI_CLICK_DISTANCE
                 });
+                self.click_count = if repeated {
+                    self.click_count % 3 + 1
+                } else {
+                    1
+                };
+                self.last_click = Some((now, self.mouse_pos));
+                self.select_mode = match self.click_count {
+                    2 => SelectMode::Word,
+                    3 => SelectMode::Line,
+                    _ => SelectMode::Char,
+                };
+                let cell = self.history_cell(self.mouse_pos);
+                self.select_anchor = cell;
+                let selection = match self.select_mode {
+                    SelectMode::Char => Selection {
+                        start: cell,
+                        end: cell,
+                    },
+                    SelectMode::Word => self.word_range(cell.0, cell.1),
+                    SelectMode::Line => self.line_range(cell.0),
+                };
+                self.selection = Some(selection);
                 self.selecting = true;
+                self.drag_scroll = 0;
+                self.next_drag_scroll = now;
                 self.window.request_redraw();
             }
             (MouseButton::Left, false) => {
                 if self.selecting {
                     self.selecting = false;
+                    self.drag_scroll = 0;
                     if let Some(selection) = self.selection {
-                        if selection.start == selection.end {
+                        // A single click on one cell is not a selection; a
+                        // double click on a one-character word is.
+                        if self.select_mode == SelectMode::Char && selection.start == selection.end
+                        {
                             self.selection = None;
                         } else if self.config.copy_on_select {
                             self.copy_selection();
@@ -1486,7 +1673,25 @@ impl State {
         }
 
         let mode = self.term.state().modes.mouse_mode;
-        if mode == MouseMode::Off || self.modifiers.shift_key() {
+        let shift = self.modifiers.shift_key();
+        if mode == MouseMode::Off && !shift {
+            let state = self.term.state();
+            if state.alt_active && state.modes.alternate_scroll {
+                // Pagers and editors that do not track the mouse still read
+                // the wheel as arrow keys, as xterm and foot do.
+                let key = if lines > 0 { b'A' } else { b'B' };
+                let sequence: &[u8] = if state.modes.application_cursor {
+                    &[0x1b, b'O', key]
+                } else {
+                    &[0x1b, b'[', key]
+                };
+                for _ in 0..lines.unsigned_abs().min(10) {
+                    self.write_pty(sequence);
+                }
+                return;
+            }
+        }
+        if mode == MouseMode::Off || shift {
             self.scroll_view(lines as isize);
         } else {
             let button = if lines > 0 { 64 } else { 65 };
@@ -1602,6 +1807,93 @@ fn echoed_glyphs(pending: &PendingEcho, grid: &Grid) -> Vec<(usize, char)> {
     }
 }
 
+/// The word under a cell, using kitty's word characters.
+fn word_selection(line: RowRef<'_>, row: usize, col: usize, cols: usize) -> Selection {
+    if cols == 0 {
+        return Selection {
+            start: (row, col),
+            end: (row, col),
+        };
+    }
+    let mut col = col.min(cols - 1);
+    // A double-width character is clicked through its second half.
+    while col > 0 && line.get(col).continuation {
+        col -= 1;
+    }
+    if !word_cell(line, col, cols) {
+        return Selection {
+            start: (row, col),
+            end: (row, col),
+        };
+    }
+    let mut start = col;
+    while start > 0 && word_cell(line, start - 1, cols) {
+        start -= 1;
+    }
+    // Start on the base cell of a wide character, never its second half.
+    while start > 0 && line.get(start).continuation {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < cols && word_cell(line, end + 1, cols) {
+        end += 1;
+    }
+    if end + 1 < cols && line.get(end + 1).continuation {
+        end += 1;
+    }
+    Selection {
+        start: (row, start),
+        end: (row, end),
+    }
+}
+
+/// The text range of a line, trimmed like kitty's triple click.
+fn line_selection(line: RowRef<'_>, row: usize, cols: usize) -> Selection {
+    if cols == 0 {
+        return Selection {
+            start: (row, 0),
+            end: (row, 0),
+        };
+    }
+    let blank = |x: usize| {
+        let cell = line.get(x);
+        cell.ch.is_whitespace() || cell.ch == '\0'
+    };
+    let mut start = 0;
+    while start < cols && blank(start) {
+        start += 1;
+    }
+    if start == cols {
+        return Selection {
+            start: (row, 0),
+            end: (row, 0),
+        };
+    }
+    let mut end = cols - 1;
+    while end > start && blank(end) {
+        end -= 1;
+    }
+    Selection {
+        start: (row, start),
+        end: (row, end),
+    }
+}
+
+/// Whether a cell is part of a word for double-click selection. This is
+/// kitty's default set of word characters, plus `:` before `//` so that URLs
+/// stay whole.
+fn word_cell(line: RowRef<'_>, x: usize, cols: usize) -> bool {
+    let cell = line.get(x);
+    if cell.continuation {
+        return true;
+    }
+    let ch = cell.ch;
+    if ch.is_alphanumeric() || "@-./_~?&=%+#".contains(ch) {
+        return true;
+    }
+    ch == ':' && x + 2 < cols && line.get(x + 1).ch == '/' && line.get(x + 2).ch == '/'
+}
+
 /// Ease the trail's corners toward the cursor, as kitty does.
 ///
 /// Every corner closes a fixed fraction of its distance per frame, so the
@@ -1694,10 +1986,60 @@ fn shell_quote(text: &str) -> String {
 mod tests {
     #[cfg(unix)]
     use super::track_alt_owner;
-    use super::{PendingEcho, ease_trail, echoed_glyphs, shell_quote, typed_char};
+    use super::{
+        PendingEcho, ease_trail, echoed_glyphs, line_selection, shell_quote, typed_char,
+        word_selection,
+    };
     use std::time::Instant;
     use winit::keyboard::ModifiersState;
     use witty_core::term::Terminal;
+
+    fn history_line(term: &Terminal, row: usize) -> witty_core::grid::RowRef<'_> {
+        term.state().history_row(row).unwrap()
+    }
+
+    #[test]
+    fn double_click_selects_the_word_under_the_pointer() {
+        let mut term = Terminal::new(40, 2, 100);
+        term.advance(b"echo https://example.com/a_b?x=1 now");
+        let line = history_line(&term, 0);
+        let selection = word_selection(line, 0, 9, 40);
+        let word: String = (selection.start.1..=selection.end.1)
+            .map(|x| line.get(x).ch)
+            .collect();
+        assert_eq!(word, "https://example.com/a_b?x=1");
+    }
+
+    #[test]
+    fn double_click_on_a_space_selects_only_it() {
+        let mut term = Terminal::new(40, 2, 100);
+        term.advance(b"echo https://example.com now");
+        let line = history_line(&term, 0);
+        let selection = word_selection(line, 0, 4, 40);
+        assert_eq!(selection.start, (0, 4));
+        assert_eq!(selection.end, (0, 4));
+    }
+
+    #[test]
+    fn double_click_keeps_a_wide_character_whole() {
+        let mut term = Terminal::new(20, 2, 100);
+        term.advance("你好 world".as_bytes());
+        let line = history_line(&term, 0);
+        // The second half of 好.
+        let selection = word_selection(line, 0, 3, 20);
+        assert_eq!(selection.start, (0, 0));
+        assert_eq!(selection.end, (0, 3));
+    }
+
+    #[test]
+    fn triple_click_trims_the_line() {
+        let mut term = Terminal::new(30, 2, 100);
+        term.advance(b"   indented text   ");
+        let line = history_line(&term, 0);
+        let selection = line_selection(line, 0, 30);
+        assert_eq!(selection.start, (0, 3));
+        assert_eq!(selection.end, (0, 15));
+    }
 
     #[test]
     fn plain_paths_stay_unquoted() {

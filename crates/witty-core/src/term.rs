@@ -38,6 +38,12 @@ pub struct Modes {
     pub mouse_mode: MouseMode,
     pub mouse_encoding: MouseEncoding,
     pub cursor_style: CursorStyle,
+    /// The application is drawing a frame and does not want it shown before
+    /// it sends the end marker (`CSI ? 2026 l`).
+    pub sync_output: bool,
+    /// The wheel is translated to arrow keys on the alternate screen, as in
+    /// foot and xterm. Applications can turn this off with `CSI ? 1007 l`.
+    pub alternate_scroll: bool,
 }
 
 impl Default for Modes {
@@ -50,6 +56,8 @@ impl Default for Modes {
             mouse_mode: MouseMode::Off,
             mouse_encoding: MouseEncoding::X10,
             cursor_style: CursorStyle::Block,
+            sync_output: false,
+            alternate_scroll: true,
         }
     }
 }
@@ -643,7 +651,9 @@ impl TerminalState {
                         MouseEncoding::X10
                     }
                 }
+                1007 => self.modes.alternate_scroll = enable,
                 2004 => self.modes.bracketed_paste = enable,
+                2026 => self.modes.sync_output = enable,
                 _ => {}
             }
         } else if mode == 4 {
