@@ -73,6 +73,36 @@ fn plain_save_and_restore_still_move_the_cursor() {
 }
 
 #[test]
+fn answers_decrqm_mode_queries() {
+    let mut term = Terminal::new(20, 5, 100);
+    term.advance(b"\x1b[?2026$p");
+    assert_eq!(term.take_responses(), vec![b"\x1b[?2026;2$y".to_vec()]);
+
+    term.advance(b"\x1b[?2026h\x1b[?1007l\x1b[?2026$p\x1b[?1007$p");
+    assert_eq!(
+        term.take_responses(),
+        vec![b"\x1b[?2026;1$y".to_vec(), b"\x1b[?1007;2$y".to_vec()]
+    );
+
+    term.advance(b"\x1b[?1049h\x1b[?1049$p\x1b[?1049l\x1b[?1049$p");
+    assert_eq!(
+        term.take_responses(),
+        vec![b"\x1b[?1049;1$y".to_vec(), b"\x1b[?1049;2$y".to_vec()]
+    );
+
+    // Modes witty does not implement are reported as unknown, not left
+    // unanswered, so a program can stop waiting.
+    term.advance(b"\x1b[?9999$p\x1b[?2027$p");
+    assert_eq!(
+        term.take_responses(),
+        vec![b"\x1b[?9999;0$y".to_vec(), b"\x1b[?2027;0$y".to_vec()]
+    );
+
+    term.advance(b"\x1b[4h\x1b[4$p");
+    assert_eq!(term.take_responses(), vec![b"\x1b[4;1$y".to_vec()]);
+}
+
+#[test]
 fn tracks_sync_output_and_alternate_scroll_modes() {
     let mut term = Terminal::new(20, 5, 100);
     // Alternate scrolling is on by default, as in foot and xterm.

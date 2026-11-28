@@ -590,6 +590,28 @@ impl TerminalState {
         }
     }
 
+    /// The DECRQM answer for a private mode: 1 set, 2 reset, 0 unknown.
+    fn private_mode_state(&self, mode: u16) -> u8 {
+        let grid = self.active_grid();
+        let set = match mode {
+            1 => self.modes.application_cursor,
+            6 => grid.origin_mode,
+            7 => grid.auto_wrap,
+            9 | 1000 => self.modes.mouse_mode != MouseMode::Off,
+            12 => self.modes.cursor_blink,
+            25 => self.modes.cursor_visible,
+            47 | 1047 | 1049 => self.alt_active,
+            1002 => matches!(self.modes.mouse_mode, MouseMode::Drag | MouseMode::Motion),
+            1003 => self.modes.mouse_mode == MouseMode::Motion,
+            1006 => self.modes.mouse_encoding == MouseEncoding::Sgr,
+            1007 => self.modes.alternate_scroll,
+            2004 => self.modes.bracketed_paste,
+            2026 => self.modes.sync_output,
+            _ => return 0,
+        };
+        if set { 1 } else { 2 }
+    }
+
     fn set_mode(&mut self, mode: u16, enable: bool, private: bool) {
         if private {
             match mode {
@@ -864,6 +886,26 @@ impl TerminalState {
             'p' => {
                 if intermediates == b"!" {
                     self.soft_reset();
+                } else if intermediates == b"?$" {
+                    // DECRQM: `CSI ? Pm $ p` asks whether a private mode is
+                    // set. Programs use it to detect synchronized output and
+                    // the other modes instead of guessing.
+                    for &mode in values {
+                        let state = self.private_mode_state(mode);
+                        self.responses
+                            .push(format!("\x1b[?{mode};{state}$y").into_bytes());
+                    }
+                } else if intermediates == b"$" {
+                    // The same query for ANSI modes; 4 is insert mode.
+                    for &mode in values {
+                        let state = match mode {
+                            4 if self.grid().insert_mode => 1,
+                            4 => 2,
+                            _ => 0,
+                        };
+                        self.responses
+                            .push(format!("\x1b[{mode};{state}$y").into_bytes());
+                    }
                 }
             }
             'q' => {
