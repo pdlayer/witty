@@ -123,6 +123,9 @@ created by `witty config`; every field is optional.
   "scrollback": 10000,     // rows, up to 1,000,000
   "shell": null,           // null = $SHELL, then /bin/sh
   "cursor_blink": true,
+  "cursor_trail": 150,             // ms the cursor must rest before a jump trails; 0 = off
+  "cursor_trail_decay": [0.1, 0.4], // fastest and slowest catch-up, seconds
+  "cursor_trail_start_threshold": 2, // cells; smaller jumps stay crisp
   "copy_on_select": false,
   "renderer": "auto"       // "auto" | "gpu" | "cpu"
 }

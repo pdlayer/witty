@@ -325,6 +325,38 @@ fn build_fields() -> Vec<Field> {
             |c| c.copy_on_select,
             |c, v| c.copy_on_select = v,
         ),
+        int_field(
+            "cursor_trail",
+            |c| c.cursor_trail,
+            |c, v| c.cursor_trail = v,
+        ),
+        text_field(
+            "cursor_trail_decay",
+            |c| format!("{} {}", c.cursor_trail_decay[0], c.cursor_trail_decay[1]),
+            |c, v| {
+                let mut parts = v.split_whitespace();
+                let fast: f32 = parts
+                    .next()
+                    .ok_or_else(|| "expected fast and slow seconds".to_string())?
+                    .parse()
+                    .map_err(|_| "expected a number of seconds".to_string())?;
+                let slow: f32 = parts
+                    .next()
+                    .ok_or_else(|| "expected fast and slow seconds".to_string())?
+                    .parse()
+                    .map_err(|_| "expected a number of seconds".to_string())?;
+                if parts.next().is_some() {
+                    return Err("expected exactly two numbers".into());
+                }
+                c.cursor_trail_decay = [fast, slow];
+                Ok(())
+            },
+        ),
+        int_field(
+            "cursor_trail_start_threshold",
+            |c| c.cursor_trail_start_threshold as u64,
+            |c, v| c.cursor_trail_start_threshold = v as usize,
+        ),
         text_field(
             "renderer",
             |c| c.renderer.as_str().to_string(),

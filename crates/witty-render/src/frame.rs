@@ -21,19 +21,12 @@ const SETTLE_RISE: f32 = 1.0;
 /// How transparent a settling glyph is when it first appears.
 const SETTLE_FADE: f32 = 0.55;
 
-/// How long the cursor's previous positions stay visible after a jump.
-pub const TRAIL_DURATION: Duration = Duration::from_millis(180);
-/// How far the cursor must jump, in cells, before it leaves a trail.
-pub const TRAIL_THRESHOLD: usize = 2;
-/// Opacity of the freshest trail cell.
-const TRAIL_ALPHA: f32 = 0.5;
-
-/// A cell the cursor jumped away from, fading out.
+/// A cursor rectangle that lags behind the real cursor and eases into it.
 #[derive(Clone, Copy, Debug)]
 pub struct CursorTrail {
-    pub row: usize,
-    pub col: usize,
-    pub start: Instant,
+    /// Top-left corner in cell units; fractional while the trail is moving.
+    pub x: f32,
+    pub y: f32,
 }
 
 /// A glyph the user just typed that is settling into place.
@@ -130,7 +123,8 @@ pub struct FrameOptions<'a> {
     pub preedit: Option<&'a str>,
     pub search: Option<SearchBar<'a>>,
     pub settling: &'a [Settling],
-    pub cursor_trail: &'a [CursorTrail],
+    /// The lagging cursor rectangle, drawn in the cursor shape.
+    pub cursor_trail: Option<CursorTrail>,
 }
 
 impl Default for FrameOptions<'_> {
@@ -143,7 +137,7 @@ impl Default for FrameOptions<'_> {
             preedit: None,
             search: None,
             settling: &[],
-            cursor_trail: &[],
+            cursor_trail: None,
         }
     }
 }
@@ -416,30 +410,22 @@ impl FrameBuilder {
             }
         }
 
-        // Cells the cursor jumped away from fade out, so a long move reads as
-        // movement instead of a blink.
         let cursor_color = rgba(palette.cursor);
         let cursor_shape = CursorShape {
             metrics: &metrics,
             padding: opts.padding,
             white_uv,
         };
-        for trail in opts.cursor_trail {
-            if trail.row >= grid.rows || trail.col >= grid.cols {
-                continue;
-            }
-            let progress = trail.start.elapsed().as_secs_f32() / TRAIL_DURATION.as_secs_f32();
-            if progress >= 1.0 {
-                continue;
-            }
-            let alpha = (1.0 - progress).powi(2) * TRAIL_ALPHA;
-            cursor_shape.push(
-                &mut frame,
-                trail.col,
-                trail.row,
-                cursor_style,
-                [cursor_color[0], cursor_color[1], cursor_color[2], alpha],
-            );
+
+        // A cursor that jumps far leaves a lagging rectangle that eases back
+        // into place, so the move reads as movement instead of a teleport.
+        if let Some(trail) = opts.cursor_trail
+            && trail.x > -1.0
+            && trail.y > -1.0
+            && trail.x < grid.cols as f32
+            && trail.y < grid.rows as f32
+        {
+            cursor_shape.push(&mut frame, trail.x, trail.y, cursor_style, cursor_color);
         }
 
         // A block cursor is painted with the cell background; the other shapes
@@ -448,7 +434,7 @@ impl FrameBuilder {
             && cursor_style != CursorStyle::Block
             && let Some((cx, cy)) = cursor
         {
-            cursor_shape.push(&mut frame, cx, cy, cursor_style, cursor_color);
+            cursor_shape.push(&mut frame, cx as f32, cy as f32, cursor_style, cursor_color);
         }
 
         // Inline IME preedit at the cursor position.
@@ -619,10 +605,12 @@ struct CursorShape<'a> {
 }
 
 impl CursorShape<'_> {
-    fn push(&self, frame: &mut Frame, col: usize, row: usize, style: CursorStyle, color: [f32; 4]) {
+    /// `col` and `row` are in cell units and may be fractional, which is how
+    /// the trail is positioned between cells.
+    fn push(&self, frame: &mut Frame, col: f32, row: f32, style: CursorStyle, color: [f32; 4]) {
         let metrics = self.metrics;
-        let x = self.padding[0] + col as f32 * metrics.width;
-        let y = self.padding[1] + row as f32 * metrics.height;
+        let x = self.padding[0] + col * metrics.width;
+        let y = self.padding[1] + row * metrics.height;
         match style {
             CursorStyle::Block => push_solid(
                 frame,

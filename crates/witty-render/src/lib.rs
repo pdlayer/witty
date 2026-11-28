@@ -7,6 +7,6 @@ pub mod gpu;
 pub use cpu::CpuRenderer;
 pub use frame::{
     CursorTrail, Frame, FrameBuilder, FrameOptions, Highlight, Quad, SETTLE_DURATION, SearchBar,
-    Selection, Settling, TRAIL_DURATION, TRAIL_THRESHOLD,
+    Selection, Settling,
 };
 pub use gpu::GpuRenderer;

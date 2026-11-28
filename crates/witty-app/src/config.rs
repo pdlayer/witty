@@ -14,6 +14,13 @@ pub struct Config {
     pub scrollback: usize,
     pub shell: Option<String>,
     pub cursor_blink: bool,
+    /// Cursor trail animation in milliseconds: the cursor must rest this long
+    /// before a long jump leaves a trail. Zero disables it.
+    pub cursor_trail: u64,
+    /// Fastest and slowest catch-up times of the trail, in seconds.
+    pub cursor_trail_decay: [f32; 2],
+    /// Smallest cursor jump, in cells, that leaves a trail.
+    pub cursor_trail_start_threshold: usize,
     pub copy_on_select: bool,
     /// Text renderer: `auto` tries Vulkan first, `gpu` forces Vulkan and `cpu`
     /// forces the software fallback.
@@ -88,6 +95,9 @@ impl Default for Config {
             scrollback: 10_000,
             shell: None,
             cursor_blink: true,
+            cursor_trail: 150,
+            cursor_trail_decay: [0.1, 0.4],
+            cursor_trail_start_threshold: 2,
             copy_on_select: false,
             renderer: RendererChoice::Auto,
         }
@@ -183,6 +193,20 @@ impl Config {
         self.window.height = self.window.height.clamp(120, 16_384);
         self.window.padding = self.window.padding.min(64);
         self.scrollback = self.scrollback.min(1_000_000);
+        self.cursor_trail = self.cursor_trail.min(5_000);
+        let [fast, slow] = self.cursor_trail_decay;
+        let fast = if fast.is_finite() {
+            fast.clamp(0.02, 2.0)
+        } else {
+            0.1
+        };
+        let slow = if slow.is_finite() {
+            slow.clamp(fast, 2.0)
+        } else {
+            0.4
+        };
+        self.cursor_trail_decay = [fast, slow];
+        self.cursor_trail_start_threshold = self.cursor_trail_start_threshold.min(50);
         if self.colors.palette.len() < 16 {
             let defaults = ColorSettings::default().palette;
             while self.colors.palette.len() < 16 {

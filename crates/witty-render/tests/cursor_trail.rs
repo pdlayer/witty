@@ -1,16 +1,14 @@
-//! The cursor leaves a fading trail behind a long jump.
-
-use std::time::Instant;
+//! The cursor trail is a lagging rectangle that eases into the cursor.
 
 use witty_core::term::Terminal;
 use witty_font::{FontConfig, FontSet};
-use witty_render::{CursorTrail, Frame, FrameBuilder, FrameOptions, TRAIL_DURATION};
+use witty_render::{CursorTrail, Frame, FrameBuilder, FrameOptions};
 
 fn build(
     fonts: &mut FontSet,
     term: &Terminal,
     builder: &mut FrameBuilder,
-    cursor_trail: &[CursorTrail],
+    cursor_trail: Option<CursorTrail>,
 ) -> Frame {
     let opts = FrameOptions {
         cursor_trail,
@@ -20,50 +18,40 @@ fn build(
 }
 
 #[test]
-fn a_cursor_jump_leaves_a_fading_trail() {
+fn a_trail_is_drawn_at_its_fractional_cell_position() {
     let Ok(mut fonts) = FontSet::new(&FontConfig::default()) else {
         return;
     };
     let term = Terminal::new(10, 3, 100);
     let mut builder = FrameBuilder::new();
 
-    let plain = build(&mut fonts, &term, &mut builder, &[]);
-    assert_eq!(plain.quads.len(), 1, "only the block cursor is drawn");
-
-    let trail = [CursorTrail {
-        row: 0,
-        col: 5,
-        start: Instant::now(),
-    }];
-    let fresh = build(&mut fonts, &term, &mut builder, &trail);
-    assert_eq!(fresh.quads.len(), plain.quads.len() + 1);
-    let quad = *fresh.quads.last().unwrap();
-    assert!(quad.x > plain.quads[0].x);
-    assert!(quad.color[3] > 0.3 && quad.color[3] < 0.6);
-
-    let half = [CursorTrail {
-        start: Instant::now() - TRAIL_DURATION / 2,
-        ..trail[0]
-    }];
-    let faded = build(&mut fonts, &term, &mut builder, &half);
-    let faded_quad = *faded.quads.last().unwrap();
-    assert!(faded_quad.color[3] < quad.color[3]);
+    let plain = build(&mut fonts, &term, &mut builder, None);
+    let trail = CursorTrail { x: 4.5, y: 1.0 };
+    let frame = build(&mut fonts, &term, &mut builder, Some(trail));
+    assert_eq!(frame.quads.len(), plain.quads.len() + 1);
+    let quad = *frame.quads.last().unwrap();
+    let metrics = fonts.metrics();
+    assert!((quad.x - 4.5 * metrics.width).abs() < 0.01);
+    assert!((quad.y - 1.0 * metrics.height).abs() < 0.01);
+    // The trail uses the cursor color at full opacity, like kitty.
+    assert_eq!(quad.color[3], 1.0);
 }
 
 #[test]
-fn an_expired_trail_is_not_drawn() {
+fn a_trail_outside_the_grid_is_not_drawn() {
     let Ok(mut fonts) = FontSet::new(&FontConfig::default()) else {
         return;
     };
     let term = Terminal::new(10, 3, 100);
     let mut builder = FrameBuilder::new();
+    let plain = build(&mut fonts, &term, &mut builder, None);
 
-    let plain = build(&mut fonts, &term, &mut builder, &[]);
-    let trail = [CursorTrail {
-        row: 0,
-        col: 5,
-        start: Instant::now() - TRAIL_DURATION,
-    }];
-    let expired = build(&mut fonts, &term, &mut builder, &trail);
-    assert_eq!(expired.quads.len(), plain.quads.len());
+    for trail in [
+        CursorTrail { x: 10.0, y: 0.0 },
+        CursorTrail { x: 0.0, y: 3.0 },
+        CursorTrail { x: -2.0, y: 0.0 },
+    ] {
+        let frame = build(&mut fonts, &term, &mut builder, Some(trail));
+        assert_eq!(frame.quads.len(), plain.quads.len());
+    }
 }
