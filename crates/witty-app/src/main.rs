@@ -840,53 +840,51 @@ impl State {
             return;
         }
 
-        // The target only moves once the cursor has rested long enough.
-        let mut target_updated = false;
+        // A trail only follows a cursor that rested in one place, so the
+        // constant cursor hopping of a TUI repaint never smears. The first
+        // sight of the cursor has nothing to animate from.
+        let first = self.last_cursor.is_none();
+        let mut rested_move = false;
         if self.last_cursor != Some(current) {
-            let first = self.last_cursor.is_none();
             let rested = now.saturating_duration_since(self.cursor_settled_at);
             self.cursor_settled_at = now;
             self.last_cursor = Some(current);
-            if first {
-                // Nothing to animate from on the first sight of the cursor.
-                self.trail_corners = target;
-                self.trail_target = target;
-            } else if rested >= Duration::from_millis(self.config.cursor_trail) {
-                target_updated = target != self.trail_target;
-                self.trail_target = target;
-            }
+            rested_move = !first && rested >= Duration::from_millis(self.config.cursor_trail);
         }
 
-        // The previous frame may be long gone while the terminal was idle, so
-        // a trail always starts from its full stretch instead of jumping most
-        // of the way in its first step.
-        let dt = now
-            .saturating_duration_since(self.trail_updated_at)
-            .as_secs_f32();
-        let dt = if target_updated && !self.trail_rendering {
-            0.0
-        } else {
-            dt
-        };
-        self.trail_updated_at = now;
-
-        // A jump that starts no trail snaps the corners to the cursor, so
-        // nothing is left behind. A running trail keeps following small
-        // moves, exactly as in kitty.
-        let threshold = self.config.cursor_trail_start_threshold as f32;
-        // The right edge and top edge of the cursor, as in kitty.
-        let dx = (self.trail_corners[0][0] - target[0][0]).abs().round();
-        let dy = (self.trail_corners[0][1] - target[0][1]).abs().round();
-        if target_updated && !self.trail_rendering && dx <= threshold && dy <= threshold {
-            self.trail_corners = self.trail_target;
-            self.trail_rendering = false;
+        if !self.trail_rendering {
+            // With no trail on screen the corners rest exactly on the cursor.
+            // Otherwise a cursor that hopped several cells would start its
+            // next trail from wherever it last rested, flying across the
+            // cells it had already left.
+            let threshold = self.config.cursor_trail_start_threshold as f32;
+            // The right edge and top edge of the cursor, as in kitty.
+            let dx = (self.trail_corners[0][0] - target[0][0]).abs().round();
+            let dy = (self.trail_corners[0][1] - target[0][1]).abs().round();
+            if rested_move && (dx > threshold || dy > threshold) {
+                // Start at full stretch: this frame shows the whole distance
+                // and the corners begin closing on the next one.
+                self.trail_target = target;
+                self.trail_rendering = true;
+                self.trail_updated_at = now;
+                return;
+            }
+            self.trail_corners = target;
+            self.trail_target = target;
+            self.trail_updated_at = now;
             return;
         }
 
-        if target_updated || self.trail_rendering {
-            let [fast, slow] = self.config.cursor_trail_decay;
-            ease_trail(&mut self.trail_corners, &self.trail_target, dt, fast, slow);
+        // A running trail keeps following small moves, exactly as in kitty.
+        if rested_move {
+            self.trail_target = target;
         }
+        let dt = now
+            .saturating_duration_since(self.trail_updated_at)
+            .as_secs_f32();
+        self.trail_updated_at = now;
+        let [fast, slow] = self.config.cursor_trail_decay;
+        ease_trail(&mut self.trail_corners, &self.trail_target, dt, fast, slow);
         // Half a cell away is close enough: the cursor covers the rest.
         self.trail_rendering =
             self.trail_corners
@@ -895,6 +893,13 @@ impl State {
                 .any(|(corner, target)| {
                     (corner[0] - target[0]).abs() >= 0.5 || (corner[1] - target[1]).abs() >= 0.5
                 });
+        if !self.trail_rendering {
+            // A finished trail must not leave its corners behind while the
+            // cursor has already moved on, or the next trail would start
+            // from there.
+            self.trail_corners = target;
+            self.trail_target = target;
+        }
     }
 
     /// The cursor shape as four corners in cell units, in kitty's order:
