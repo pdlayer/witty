@@ -277,6 +277,11 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        // Sampling the foreground process group here keeps it independent of
+        // redraws: a compositor can stop delivering frame callbacks while the
+        // window is hidden.
+        #[cfg(unix)]
+        state.check_foreground();
         if state.pty_activity || state.pty_pending {
             state.pty_activity = false;
             state.window.request_redraw();
@@ -410,8 +415,10 @@ struct State {
     pty: Option<PtySession>,
     #[cfg(unix)]
     shell_pgrp: Option<u32>,
+    /// Process group that entered the alternate screen, when it is not the
+    /// shell's own.
     #[cfg(unix)]
-    foreground_pgrp: Option<u32>,
+    alt_owner: Option<u32>,
     padding: f32,
     last_size: PhysicalSize<u32>,
     perf_frames: u32,
@@ -485,8 +492,6 @@ impl State {
 
         #[cfg(unix)]
         let shell_pgrp = pty.shell_pgrp();
-        #[cfg(unix)]
-        let foreground_pgrp = pty.foreground_pgrp();
 
         let clipboard = match Clipboard::new() {
             Ok(clipboard) => Some(clipboard),
@@ -520,7 +525,7 @@ impl State {
             #[cfg(unix)]
             shell_pgrp,
             #[cfg(unix)]
-            foreground_pgrp,
+            alt_owner: None,
             padding,
             last_size: PhysicalSize::new(0, 0),
             perf_frames: 0,
@@ -680,6 +685,15 @@ impl State {
         received || pending || exited
     }
 
+    /// Track which foreground job owns the alternate screen and recover from a
+    /// job that died without restoring it.
+    ///
+    /// When the shell owns the terminal again while the alternate screen is
+    /// still active, the job that entered it is gone (killed, crashed or
+    /// suspended) and its screen is stale. This is an invariant rather than a
+    /// one-shot transition check, so it also holds when the app never saw the
+    /// switch, for example while the window was hidden and the compositor
+    /// stopped delivering frames.
     #[cfg(unix)]
     fn check_foreground(&mut self) {
         let Some(shell) = self.shell_pgrp else {
@@ -691,17 +705,16 @@ impl State {
         let Some(current) = pty.foreground_pgrp() else {
             return;
         };
-        let previous = self.foreground_pgrp.replace(current);
-        if let Some(previous) = previous
-            && previous != current
-        {
-            debug!(previous, current, shell, "foreground process group changed");
-        }
-        if previous.is_some_and(|previous| previous != current)
-            && current == shell
-            && self.term.state().alt_active
-        {
-            debug!("foreground job left the alternate screen active; restoring the main screen");
+        if track_alt_owner(
+            self.term.state().alt_active,
+            shell,
+            current,
+            &mut self.alt_owner,
+        ) {
+            debug!(
+                shell,
+                "the shell owns the terminal but the alternate screen is still active; restoring the main screen"
+            );
             self.term.state_mut().leave_alt_after_foreground_exit();
             self.window.request_redraw();
         }
@@ -847,15 +860,35 @@ impl State {
             warn!("paste requested but the clipboard is unavailable");
             return;
         };
-        let text = match clipboard.get_text() {
-            Ok(text) => text,
+        let text = clipboard.get_text().unwrap_or_default();
+        if !text.is_empty() {
+            debug!(chars = text.chars().count(), "clipboard text read");
+            self.paste_text(&text);
+            return;
+        }
+
+        // A screenshot on the clipboard has no text representation, so paste a
+        // path to it instead: TUIs such as opencode attach images by path.
+        let image = match clipboard.get_image() {
+            Ok(image) => image,
             Err(error) => {
-                warn!("failed to read clipboard: {error}");
+                debug!("clipboard has no text or image: {error}");
                 return;
             }
         };
-        debug!(chars = text.chars().count(), "clipboard text read");
-        self.paste_text(&text);
+        match save_pasted_image(&image) {
+            Ok(path) => {
+                debug!(
+                    width = image.width,
+                    height = image.height,
+                    path = %path.display(),
+                    "clipboard image saved"
+                );
+                let text = shell_quote(&path.to_string_lossy());
+                self.paste_text(&text);
+            }
+            Err(error) => warn!("failed to save clipboard image: {error}"),
+        }
     }
 
     /// Send text to the child the same way a paste does, honouring bracketed
@@ -1253,6 +1286,43 @@ fn compute_grid(size: PhysicalSize<u32>, fonts: &FontSet, padding: f32) -> (usiz
     (cols, rows)
 }
 
+/// Remember which process group entered the alternate screen and report
+/// whether that screen is now stale.
+///
+/// Returns `true` when a job owned the alternate screen and the shell has the
+/// terminal back, meaning the job is gone (killed, crashed or suspended).
+/// Without a recorded owner the screen was entered by a program running in the
+/// shell's own process group, as with `witty -e htop`, and must be left alone.
+#[cfg(unix)]
+fn track_alt_owner(alt_active: bool, shell: u32, current: u32, owner: &mut Option<u32>) -> bool {
+    if !alt_active {
+        *owner = None;
+        return false;
+    }
+    if current != shell {
+        *owner = Some(current);
+        return false;
+    }
+    owner.take().is_some()
+}
+
+/// Write a clipboard image to a PNG file so it can be pasted as a path.
+fn save_pasted_image(image: &arboard::ImageData<'_>) -> Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("witty-paste-{}-{nanos}.png", std::process::id()));
+    image::save_buffer(
+        &path,
+        &image.bytes,
+        image.width as u32,
+        image.height as u32,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(path)
+}
+
 /// Quote a path for the shell only when it contains characters the shell
 /// would otherwise interpret. Non-ASCII characters are safe unquoted.
 fn shell_quote(text: &str) -> String {
@@ -1281,7 +1351,9 @@ fn shell_quote(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    #[cfg(unix)]
+    use super::track_alt_owner;
+    use super::{save_pasted_image, shell_quote};
 
     #[test]
     fn plain_paths_stay_unquoted() {
@@ -1297,8 +1369,68 @@ mod tests {
         assert_eq!(shell_quote("/tmp/a;b"), "'/tmp/a;b'");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_foreground_job_restores_the_main_screen() {
+        let mut owner = None;
+        // opencode takes the alternate screen in its own process group.
+        assert!(!track_alt_owner(true, 10, 20, &mut owner));
+        assert_eq!(owner, Some(20));
+        // It was killed, so the shell owns the terminal again.
+        assert!(track_alt_owner(true, 10, 10, &mut owner));
+        assert_eq!(owner, None);
+        // The recovery happens once.
+        assert!(!track_alt_owner(true, 10, 10, &mut owner));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_in_the_shell_process_group_keeps_its_screen() {
+        // `witty -e htop` runs htop in the shell's own process group, so the
+        // foreground group never changes and the alternate screen is valid.
+        let mut owner = None;
+        assert!(!track_alt_owner(true, 10, 10, &mut owner));
+        assert_eq!(owner, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_pager_does_not_restore_the_main_screen() {
+        let mut owner = None;
+        assert!(!track_alt_owner(true, 10, 20, &mut owner));
+        // vim runs inside tig in its own process group and keeps the screen.
+        assert!(!track_alt_owner(true, 10, 30, &mut owner));
+        assert_eq!(owner, Some(30));
+        // Control returns to tig, not to the shell.
+        assert!(!track_alt_owner(true, 10, 20, &mut owner));
+        assert_eq!(owner, Some(20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaving_the_alternate_screen_forgets_the_owner() {
+        let mut owner = Some(20);
+        assert!(!track_alt_owner(false, 10, 10, &mut owner));
+        assert_eq!(owner, None);
+    }
+
     #[test]
     fn empty_is_quoted() {
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn clipboard_images_are_saved_as_png() {
+        let image = arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 255].into(),
+        };
+        let path = save_pasted_image(&image).unwrap();
+        let decoded = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        let _ = std::fs::remove_file(path);
     }
 }
