@@ -57,6 +57,8 @@ impl PtySession {
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("WITTY", "1");
+        command.env("TERM_PROGRAM", "witty");
+        command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         if let Ok(cwd) = std::env::current_dir() {
             command.cwd(cwd);
         }

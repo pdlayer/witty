@@ -28,28 +28,19 @@ fn have_chafa() -> bool {
         .is_ok()
 }
 
-#[test]
-fn chafa_detects_sixel_and_sends_an_image() {
-    if !have_chafa() {
-        return;
-    }
+/// Run chafa in a pty and answer its terminal queries, returning the terminal
+/// state it produced.
+fn run_chafa(extra_args: &[&str]) -> Terminal {
     let dir = std::env::temp_dir().join("witty-chafa-test");
     std::fs::create_dir_all(&dir).expect("create the temp dir");
     let image = dir.join("red.png");
     write_png(&image);
+    let mut args: Vec<String> = extra_args.iter().map(|arg| arg.to_string()).collect();
+    args.push(image.display().to_string());
 
     let mut term = Terminal::new(80, 24, 1000);
     term.state_mut().set_cell_size(8, 16);
-    let mut pty = PtySession::spawn(
-        "chafa",
-        &["--size".into(), "10x5".into(), image.display().to_string()],
-        80,
-        24,
-        640,
-        384,
-        || {},
-    )
-    .expect("spawn chafa");
+    let mut pty = PtySession::spawn("chafa", &args, 80, 24, 640, 384, || {}).expect("spawn chafa");
 
     // Answer the terminal's queries and watch what chafa does with the replies.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -71,7 +62,15 @@ fn chafa_detects_sixel_and_sends_an_image() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    term
+}
 
+#[test]
+fn chafa_detects_sixel_and_sends_an_image() {
+    if !have_chafa() {
+        return;
+    }
+    let term = run_chafa(&["--size", "10x5"]);
     let graphics = &term.state().graphics;
     assert_eq!(
         graphics.image_count(),
@@ -86,4 +85,20 @@ fn chafa_detects_sixel_and_sends_an_image() {
         image.width > 1 && image.height > 1,
         "the image is not empty"
     );
+}
+
+#[test]
+fn chafa_speaks_kitty_when_asked_for_it() {
+    if !have_chafa() {
+        return;
+    }
+    let term = run_chafa(&["--format", "kitty", "--size", "10x5"]);
+    let graphics = &term.state().graphics;
+    assert_eq!(
+        graphics.image_count(),
+        1,
+        "chafa should have sent one kitty image"
+    );
+    let placement = &graphics.placements[0];
+    assert!(!placement.exact, "kitty images are fitted to the cell box");
 }

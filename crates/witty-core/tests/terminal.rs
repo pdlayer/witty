@@ -736,3 +736,51 @@ fn answers_window_manipulation_queries() {
         "\x1b[6;16;8t\x1b[4;384;640t\x1b[8;24;80t"
     );
 }
+
+/// A small red Sixel image, eight by sixteen pixels.
+fn red_sixel() -> &'static [u8] {
+    b"\x1bPq\"1;1;8;16#0;2;100;0;0!8~-\x1b\\"
+}
+
+#[test]
+fn erasing_the_display_removes_the_images_on_it() {
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut().set_cell_size(8, 16);
+    term.advance(red_sixel());
+    assert_eq!(term.state().graphics.placement_count(), 1);
+
+    term.advance(b"\x1b[2J");
+    assert_eq!(term.state().graphics.placement_count(), 0);
+}
+
+#[test]
+fn an_image_in_the_scrollback_survives_erasing_the_screen() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.state_mut().set_cell_size(8, 16);
+    term.advance(red_sixel());
+    // Push the image into the scrollback.
+    for _ in 0..6 {
+        term.advance(b"\r\n");
+    }
+    assert_eq!(term.state().graphics.placement_count(), 1);
+
+    term.advance(b"\x1b[2J");
+    assert_eq!(
+        term.state().graphics.placement_count(),
+        1,
+        "the image is above the screen and stays"
+    );
+
+    // `clear` also drops the scrollback.
+    term.advance(b"\x1b[3J");
+    assert_eq!(term.state().graphics.placement_count(), 0);
+}
+
+#[test]
+fn erasing_a_line_keeps_its_image() {
+    let mut term = Terminal::new(20, 6, 100);
+    term.state_mut().set_cell_size(8, 16);
+    term.advance(red_sixel());
+    term.advance(b"\x1b[K");
+    assert_eq!(term.state().graphics.placement_count(), 1);
+}

@@ -157,6 +157,19 @@ impl Graphics {
     }
 
     /// The oldest scrollback row was dropped: images anchored to it move up.
+    /// Drop the placements on screen, leaving the ones in the scrollback.
+    /// `first_row` is the top row of the screen in absolute rows.
+    pub fn clear_visible(&mut self, screen: Screen, first_row: usize, rows: usize) {
+        let last = first_row + rows;
+        self.placements
+            .retain(|p| p.screen != screen || p.row + p.rows.max(1) <= first_row || p.row >= last);
+    }
+
+    /// Drop every placement of one screen, including its scrollback rows.
+    pub fn clear_screen(&mut self, screen: Screen) {
+        self.placements.retain(|p| p.screen != screen);
+    }
+
     pub fn trim_history(&mut self) {
         self.placements
             .retain(|p| p.screen != Screen::Main || p.row > 0);

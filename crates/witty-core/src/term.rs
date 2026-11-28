@@ -281,14 +281,18 @@ impl TerminalState {
         self.cell_size
     }
 
+    /// The absolute row of the screen's first line.
+    fn screen_base(&self) -> usize {
+        if self.alt_active {
+            0
+        } else {
+            self.history_len()
+        }
+    }
+
     /// The cursor's row as an absolute history row.
     fn absolute_row(&self) -> usize {
-        let row = self.active_grid().cursor.y;
-        if self.alt_active {
-            row
-        } else {
-            self.history_len() + row
-        }
+        self.screen_base() + self.active_grid().cursor.y
     }
 
     fn screen(&self) -> Screen {
@@ -935,12 +939,27 @@ impl TerminalState {
             }
             'J' => {
                 let mode = first;
-                if mode == 3 {
-                    self.scrollback.clear();
-                    self.scroll_offset = 0;
-                } else {
-                    let pen = self.pen;
-                    self.grid_mut().erase_in_display(mode, pen);
+                let screen = self.screen();
+                match mode {
+                    2 => {
+                        let pen = self.pen;
+                        self.grid_mut().erase_in_display(mode, pen);
+                        // Erasing the display takes the images on it with it,
+                        // as in kitty. Images in the scrollback stay.
+                        let first = self.screen_base();
+                        let rows = self.active_grid().rows;
+                        self.graphics.clear_visible(screen, first, rows);
+                    }
+                    3 => {
+                        self.scrollback.clear();
+                        self.scroll_offset = 0;
+                        // The saved lines are gone, and so are their images.
+                        self.graphics.clear_screen(screen);
+                    }
+                    _ => {
+                        let pen = self.pen;
+                        self.grid_mut().erase_in_display(mode, pen);
+                    }
                 }
             }
             'K' => {
