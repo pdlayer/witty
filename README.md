@@ -169,7 +169,7 @@ because that is what the alias points to.
 | `Ctrl+Shift+0` | Reset the font size |
 | `Shift+PageUp` / `Shift+PageDown` | Scroll the view |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | Jump to the top / bottom |
-| Mouse drag | Select text |
+| Mouse drag | Select text (hold `Shift` when the application tracks the mouse) |
 | Double / triple click | Select the word / line |
 | Mouse wheel | Scroll, report to the application in mouse mode, or send arrow keys to an alternate-screen app |
 
