@@ -2,9 +2,9 @@
 
 A fast, native, GPU-based terminal emulator for Linux.
 
-> Status: **0.1 / early**. Linux only. Wayland (KDE first) and X11 are the
-> supported backends. macOS is not supported and has no planned support.
-> Windows is planned for later.
+> Status: **0.1 / early**. Linux only for now. Wayland (KDE first) and X11
+> are the supported backends. BSD is a possible future target; macOS and
+> Windows are not planned.
 
 ## Contents
 
@@ -243,7 +243,7 @@ cargo run --release -p witty-core --example parse_bench -- /path/to/text
 
 - Kitty graphics protocol
 - Sixel graphics
-- Windows support
+- BSD support, if it can be done without compromising the Linux backends
 - Input-latency and sustained-frame-time measurements at high refresh rates
 
 ## License
