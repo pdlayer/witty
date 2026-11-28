@@ -48,6 +48,31 @@ fn only_explicit_placements_count_as_positioning() {
 }
 
 #[test]
+fn a_kitty_keyboard_query_does_not_restore_the_cursor() {
+    let mut term = Terminal::new(40, 10, 100);
+    term.advance(b"echo one\r\necho two\r\n");
+    assert_eq!(term.state().cursor_position(), Some((0, 2)));
+
+    // opencode asks for the kitty keyboard flags before it takes the screen.
+    // `CSI ? u` is a query, not ANSI.SYS restore, so it must not move the
+    // cursor to (0, 0) and leave the shell prompt at the top afterwards.
+    term.advance(b"\x1b[?u");
+    assert_eq!(term.state().cursor_position(), Some((0, 2)));
+
+    term.advance(b"\x1b[?1049h\x1b[2J\x1b[?1049l");
+    assert_eq!(term.state().cursor_position(), Some((0, 2)));
+}
+
+#[test]
+fn plain_save_and_restore_still_move_the_cursor() {
+    let mut term = Terminal::new(20, 5, 100);
+    term.advance(b"\x1b[s\x1b[3;4H\x1b[u");
+    assert_eq!(term.state().cursor_position(), Some((0, 0)));
+    term.advance(b"\x1b[2;2H\x1b[s\x1b[5;5H\x1b[u");
+    assert_eq!(term.state().cursor_position(), Some((1, 1)));
+}
+
+#[test]
 fn tracks_sync_output_and_alternate_scroll_modes() {
     let mut term = Terminal::new(20, 5, 100);
     // Alternate scrolling is on by default, as in foot and xterm.

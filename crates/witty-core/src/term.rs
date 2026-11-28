@@ -877,8 +877,13 @@ impl TerminalState {
                 let bottom = values.get(1).copied().unwrap_or(rows as u16).max(1) as usize - 1;
                 self.grid_mut().set_scroll_region(top, bottom);
             }
-            's' => self.grid_mut().save_cursor(),
-            'u' => self.grid_mut().restore_cursor(),
+            // `CSI s` / `CSI u` are ANSI.SYS save/restore. The prefixed forms
+            // are not: `CSI ? u` is the kitty keyboard protocol query, and
+            // treating it as a restore would jump the cursor to (0, 0) and
+            // print the shell prompt over the top of the screen after a TUI
+            // exits.
+            's' if intermediates.is_empty() => self.grid_mut().save_cursor(),
+            'u' if intermediates.is_empty() => self.grid_mut().restore_cursor(),
             't' => {}
             _ => {}
         }
