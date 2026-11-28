@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use witty_core::color::Palette;
 use witty_core::grid::Cell;
 use witty_core::term::{CursorStyle, TerminalState};
-use witty_font::{FontSet, RunCell, TextStyle};
+use witty_font::{CellMetrics, FontSet, RunCell, TextStyle};
 
 /// Search-match background.
 pub const HIGHLIGHT_BG: [u8; 3] = [0x5a, 0x4a, 0x00];
@@ -20,6 +20,21 @@ pub const SETTLE_DURATION: Duration = Duration::from_millis(110);
 const SETTLE_RISE: f32 = 1.0;
 /// How transparent a settling glyph is when it first appears.
 const SETTLE_FADE: f32 = 0.55;
+
+/// How long the cursor's previous positions stay visible after a jump.
+pub const TRAIL_DURATION: Duration = Duration::from_millis(180);
+/// How far the cursor must jump, in cells, before it leaves a trail.
+pub const TRAIL_THRESHOLD: usize = 2;
+/// Opacity of the freshest trail cell.
+const TRAIL_ALPHA: f32 = 0.5;
+
+/// A cell the cursor jumped away from, fading out.
+#[derive(Clone, Copy, Debug)]
+pub struct CursorTrail {
+    pub row: usize,
+    pub col: usize,
+    pub start: Instant,
+}
 
 /// A glyph the user just typed that is settling into place.
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +130,7 @@ pub struct FrameOptions<'a> {
     pub preedit: Option<&'a str>,
     pub search: Option<SearchBar<'a>>,
     pub settling: &'a [Settling],
+    pub cursor_trail: &'a [CursorTrail],
 }
 
 impl Default for FrameOptions<'_> {
@@ -127,6 +143,7 @@ impl Default for FrameOptions<'_> {
             preedit: None,
             search: None,
             settling: &[],
+            cursor_trail: &[],
         }
     }
 }
@@ -399,31 +416,39 @@ impl FrameBuilder {
             }
         }
 
-        // Cursor shapes other than a block are drawn on top of the text.
-        if cursor_on && let Some((cx, cy)) = cursor {
-            let cell_x = opts.padding[0] + cx as f32 * metrics.width;
-            let cell_y = opts.padding[1] + cy as f32 * metrics.height;
-            match cursor_style {
-                CursorStyle::Block => {}
-                CursorStyle::Beam => push_solid(
-                    &mut frame,
-                    cell_x,
-                    cell_y,
-                    2.0,
-                    metrics.height,
-                    white_uv,
-                    rgba(palette.cursor),
-                ),
-                CursorStyle::Underline => push_solid(
-                    &mut frame,
-                    cell_x,
-                    cell_y + metrics.height - 2.0,
-                    metrics.width,
-                    2.0,
-                    white_uv,
-                    rgba(palette.cursor),
-                ),
+        // Cells the cursor jumped away from fade out, so a long move reads as
+        // movement instead of a blink.
+        let cursor_color = rgba(palette.cursor);
+        let cursor_shape = CursorShape {
+            metrics: &metrics,
+            padding: opts.padding,
+            white_uv,
+        };
+        for trail in opts.cursor_trail {
+            if trail.row >= grid.rows || trail.col >= grid.cols {
+                continue;
             }
+            let progress = trail.start.elapsed().as_secs_f32() / TRAIL_DURATION.as_secs_f32();
+            if progress >= 1.0 {
+                continue;
+            }
+            let alpha = (1.0 - progress).powi(2) * TRAIL_ALPHA;
+            cursor_shape.push(
+                &mut frame,
+                trail.col,
+                trail.row,
+                cursor_style,
+                [cursor_color[0], cursor_color[1], cursor_color[2], alpha],
+            );
+        }
+
+        // A block cursor is painted with the cell background; the other shapes
+        // are drawn on top of the text.
+        if cursor_on
+            && cursor_style != CursorStyle::Block
+            && let Some((cx, cy)) = cursor
+        {
+            cursor_shape.push(&mut frame, cx, cy, cursor_style, cursor_color);
         }
 
         // Inline IME preedit at the cursor position.
@@ -584,6 +609,42 @@ fn push_solid(
         [uv[0], uv[1], uv[0], uv[1]],
         color,
     );
+}
+
+/// Cursor geometry, shared by the cursor and its fading trail.
+struct CursorShape<'a> {
+    metrics: &'a CellMetrics,
+    padding: [f32; 2],
+    white_uv: [f32; 2],
+}
+
+impl CursorShape<'_> {
+    fn push(&self, frame: &mut Frame, col: usize, row: usize, style: CursorStyle, color: [f32; 4]) {
+        let metrics = self.metrics;
+        let x = self.padding[0] + col as f32 * metrics.width;
+        let y = self.padding[1] + row as f32 * metrics.height;
+        match style {
+            CursorStyle::Block => push_solid(
+                frame,
+                x,
+                y,
+                metrics.width,
+                metrics.height,
+                self.white_uv,
+                color,
+            ),
+            CursorStyle::Beam => push_solid(frame, x, y, 2.0, metrics.height, self.white_uv, color),
+            CursorStyle::Underline => push_solid(
+                frame,
+                x,
+                y + metrics.height - 2.0,
+                metrics.width,
+                2.0,
+                self.white_uv,
+                color,
+            ),
+        }
+    }
 }
 
 fn push_quad(

@@ -23,12 +23,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
+use witty_core::grid::Grid;
 use witty_core::pty::{PtyEvent, PtySession};
-use witty_core::term::{MouseEncoding, MouseMode, Terminal, TerminalState};
+use witty_core::term::{MouseEncoding, MouseMode, Terminal};
 use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
 use witty_render::{
-    CpuRenderer, Frame, FrameBuilder, FrameOptions, GpuRenderer, SETTLE_DURATION, SearchBar,
-    Selection, Settling,
+    CpuRenderer, CursorTrail, Frame, FrameBuilder, FrameOptions, GpuRenderer, SETTLE_DURATION,
+    SearchBar, Selection, Settling, TRAIL_DURATION, TRAIL_THRESHOLD,
 };
 
 use crate::config::{Config, RendererChoice};
@@ -45,14 +46,18 @@ const PTY_BATCH_BYTES: usize = 128 * 1024;
 /// Maximum number of PTY reads handled in one batch.
 const PTY_BATCH_EVENTS: usize = 64;
 
-/// A character just sent to the PTY that the shell is expected to echo back at
-/// a known cell.
+/// A key just sent to the PTY that the shell is expected to echo back at a
+/// known cell.
 #[derive(Clone, Copy, Debug)]
 struct PendingEcho {
     at: Instant,
     row: usize,
     col: usize,
-    ch: char,
+    /// The typed character, or `None` when a control key was sent: its echo is
+    /// whatever the shell draws there, usually caret notation such as `^C`.
+    ch: Option<char>,
+    /// Contents of the two cells at the cursor before a control key.
+    before: [char; 2],
 }
 
 #[derive(Debug)]
@@ -458,8 +463,12 @@ struct State {
     title: String,
     /// Glyphs the user typed that are still settling into place.
     settling: Vec<Settling>,
-    /// The echo of the character that was typed last.
+    /// The echo of the key that was sent last.
     pending_echo: Option<PendingEcho>,
+    /// Cells the cursor jumped away from and that are still fading.
+    cursor_trail: Vec<CursorTrail>,
+    /// Where the cursor was when the last frame was built.
+    last_cursor: Option<(usize, usize)>,
 }
 
 impl State {
@@ -567,6 +576,8 @@ impl State {
             blink_on: true,
             settling: Vec::new(),
             pending_echo: None,
+            cursor_trail: Vec::new(),
+            last_cursor: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
             title: String::new(),
         })
@@ -706,8 +717,44 @@ impl State {
         received || pending || exited
     }
 
-    /// Animate a character the shell echoed back into the cell where the
-    /// cursor was when the key was typed.
+    /// What the shell is expected to echo for the key that is about to be
+    /// sent, if it is a key the user pressed rather than a program event.
+    fn echo_for(&self, event: &KeyEvent, modifiers: ModifiersState) -> Option<PendingEcho> {
+        let state = self.term.state();
+        let (col, row) = state.cursor_position()?;
+        let grid = state.active_grid();
+        if row >= grid.rows || col >= grid.cols {
+            return None;
+        }
+        let ch = typed_char(event.text.as_deref(), modifiers);
+        // Ctrl+letter and Ctrl+symbol make the shell draw caret notation such
+        // as `^C`, so those two cells are compared with their contents.
+        let caret = ch.is_none()
+            && modifiers.control_key()
+            && !modifiers.alt_key()
+            && !modifiers.super_key();
+        if ch.is_none() && !caret {
+            return None;
+        }
+        let before = if caret {
+            [
+                grid.cell(col, row).ch,
+                grid.cell((col + 1).min(grid.cols - 1), row).ch,
+            ]
+        } else {
+            ['\0'; 2]
+        };
+        Some(PendingEcho {
+            at: Instant::now(),
+            row,
+            col,
+            ch,
+            before,
+        })
+    }
+
+    /// Animate the glyphs the shell echoed back where the cursor was when the
+    /// key was typed.
     fn collect_echo(&mut self) {
         let Some(pending) = self.pending_echo else {
             return;
@@ -716,14 +763,53 @@ impl State {
             self.pending_echo = None;
             return;
         }
-        if !echo_landed(&pending, self.term.state()) {
+        if self.term.state().scroll_offset != 0 {
+            return;
+        }
+        let landed = echoed_glyphs(&pending, self.term.state().active_grid());
+        if landed.is_empty() {
             return;
         }
         self.pending_echo = None;
+        for (col, ch) in landed {
+            self.push_settling(pending.row, col, ch);
+        }
+    }
+
+    /// Leave a fading trail behind the cursor when it jumps far enough.
+    fn update_cursor_trail(&mut self) {
+        let state = self.term.state();
+        let current = if state.alt_active || state.scroll_offset != 0 || !state.modes.cursor_visible
+        {
+            None
+        } else {
+            state.cursor_position()
+        };
+        let Some(current) = current else {
+            self.cursor_trail.clear();
+            self.last_cursor = None;
+            return;
+        };
+        if let Some(previous) = self.last_cursor.replace(current)
+            && should_trail(previous, current)
+        {
+            self.cursor_trail.push(CursorTrail {
+                row: previous.1,
+                col: previous.0,
+                start: Instant::now(),
+            });
+        }
+    }
+
+    /// Start the settle animation for one cell, replacing an older one so a
+    /// quickly retyped cell does not finish too early.
+    fn push_settling(&mut self, row: usize, col: usize, ch: char) {
+        self.settling
+            .retain(|settling| settling.row != row || settling.col != col);
         self.settling.push(Settling {
-            row: pending.row,
-            col: pending.col,
-            ch: pending.ch,
+            row,
+            col,
+            ch,
             start: Instant::now(),
         });
     }
@@ -788,8 +874,11 @@ impl State {
         }
         self.resize(size);
 
+        self.update_cursor_trail();
         self.settling
             .retain(|settling| settling.start.elapsed() < SETTLE_DURATION);
+        self.cursor_trail
+            .retain(|trail| trail.start.elapsed() < TRAIL_DURATION);
 
         let build_started = Instant::now();
         let frame = {
@@ -804,6 +893,7 @@ impl State {
                     text: bar_text.as_str(),
                 }),
                 settling: &self.settling,
+                cursor_trail: &self.cursor_trail,
             };
             self.frame_builder.build(
                 &mut self.fonts,
@@ -838,7 +928,7 @@ impl State {
             self.perf_render = Duration::ZERO;
         }
 
-        if self.pty_pending || !self.settling.is_empty() {
+        if self.pty_pending || !self.settling.is_empty() || !self.cursor_trail.is_empty() {
             self.window.request_redraw();
         }
 
@@ -1094,19 +1184,10 @@ impl State {
         let application_cursor = self.term.state().modes.application_cursor;
         if let Some(bytes) = encode_key(&event, modifiers, application_cursor) {
             self.term.state_mut().reset_scroll();
-            // Only plain typing settles: the shell echoes the character at the
-            // cursor, and the glyph animates once it lands there.
-            self.pending_echo = typed_char(event.text.as_deref(), modifiers).and_then(|ch| {
-                self.term
-                    .state()
-                    .cursor_position()
-                    .map(|(col, row)| PendingEcho {
-                        at: Instant::now(),
-                        row,
-                        col,
-                        ch,
-                    })
-            });
+            // Only keys the user pressed settle: the shell echoes the character
+            // (or caret notation for a control key) at the cursor, and those
+            // glyphs animate once they land there.
+            self.pending_echo = self.echo_for(&event, modifiers);
             self.write_pty(&bytes);
             self.window.request_redraw();
         }
@@ -1347,13 +1428,34 @@ fn track_alt_owner(alt_active: bool, shell: u32, current: u32, owner: &mut Optio
     owner.take().is_some()
 }
 
-/// Whether the shell echoed a typed character into the cell it was typed at.
-fn echo_landed(pending: &PendingEcho, state: &TerminalState) -> bool {
-    let grid = state.active_grid();
-    state.scroll_offset == 0
-        && pending.row < grid.rows
-        && pending.col < grid.cols
-        && grid.cell(pending.col, pending.row).ch == pending.ch
+/// The glyphs a key's echo landed on: the typed character itself, or the cells
+/// of a control key's caret notation.
+fn echoed_glyphs(pending: &PendingEcho, grid: &Grid) -> Vec<(usize, char)> {
+    if pending.row >= grid.rows || pending.col >= grid.cols {
+        return Vec::new();
+    }
+    match pending.ch {
+        Some(ch) => (grid.cell(pending.col, pending.row).ch == ch)
+            .then_some(vec![(pending.col, ch)])
+            .unwrap_or_default(),
+        None => pending
+            .before
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, before)| {
+                let col = pending.col + offset;
+                let cell = grid.cell(col, pending.row);
+                (col < grid.cols && !cell.ch.is_whitespace() && cell.ch != *before)
+                    .then_some((col, cell.ch))
+            })
+            .collect(),
+    }
+}
+
+/// Whether a cursor jump is long enough to leave a trail. Single-cell moves,
+/// which is what typing does, stay crisp.
+fn should_trail(from: (usize, usize), to: (usize, usize)) -> bool {
+    from.0.abs_diff(to.0) >= TRAIL_THRESHOLD || from.1.abs_diff(to.1) >= TRAIL_THRESHOLD
 }
 
 /// The single printable character a key event types into the terminal.
@@ -1399,7 +1501,7 @@ fn shell_quote(text: &str) -> String {
 mod tests {
     #[cfg(unix)]
     use super::track_alt_owner;
-    use super::{PendingEcho, echo_landed, shell_quote, typed_char};
+    use super::{PendingEcho, echoed_glyphs, shell_quote, should_trail, typed_char};
     use std::time::Instant;
     use winit::keyboard::ModifiersState;
     use witty_core::term::Terminal;
@@ -1463,12 +1565,13 @@ mod tests {
         assert_eq!(owner, None);
     }
 
-    fn pending(ch: char, row: usize, col: usize) -> PendingEcho {
+    fn pending(ch: Option<char>, row: usize, col: usize, before: [char; 2]) -> PendingEcho {
         PendingEcho {
             at: Instant::now(),
             row,
             col,
             ch,
+            before,
         }
     }
 
@@ -1476,16 +1579,62 @@ mod tests {
     fn an_echo_lands_in_the_cell_it_was_typed_at() {
         let mut term = Terminal::new(10, 3, 100);
         term.advance(b"hi");
-        assert!(echo_landed(&pending('h', 0, 0), term.state()));
-        assert!(echo_landed(&pending('i', 0, 1), term.state()));
+        let typed = |ch| pending(Some(ch), 0, 0, ['\0'; 2]);
+        assert_eq!(
+            echoed_glyphs(&typed('h'), term.state().active_grid()),
+            vec![(0, 'h')]
+        );
+        assert_eq!(
+            echoed_glyphs(
+                &pending(Some('i'), 0, 1, ['\0'; 2]),
+                term.state().active_grid()
+            ),
+            vec![(1, 'i')]
+        );
         // Another character in the same cell is not the echo.
-        assert!(!echo_landed(&pending('x', 0, 0), term.state()));
+        assert!(echoed_glyphs(&typed('x'), term.state().active_grid()).is_empty());
         // A stale row or column must not panic after a resize.
-        assert!(!echo_landed(&pending('h', 9, 0), term.state()));
-        assert!(!echo_landed(&pending('h', 0, 9), term.state()));
-        // Scrolling shows history instead of the live grid.
-        term.state_mut().scroll_offset = 1;
-        assert!(!echo_landed(&pending('h', 0, 0), term.state()));
+        assert!(
+            echoed_glyphs(
+                &pending(Some('h'), 9, 0, ['\0'; 2]),
+                term.state().active_grid()
+            )
+            .is_empty()
+        );
+        assert!(
+            echoed_glyphs(
+                &pending(Some('h'), 0, 9, ['\0'; 2]),
+                term.state().active_grid()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_control_key_settles_its_caret_notation() {
+        let mut term = Terminal::new(10, 3, 100);
+        term.advance(b"$ ");
+        // The cells at the cursor are blank before Ctrl+C.
+        let ctrl_c = pending(None, 0, 2, [' ', ' ']);
+        term.advance(b"^C");
+        assert_eq!(
+            echoed_glyphs(&ctrl_c, term.state().active_grid()),
+            vec![(2, '^'), (3, 'C')]
+        );
+
+        // A prompt redrawn in the same cells leaves them unchanged.
+        let mut term = Terminal::new(10, 3, 100);
+        term.advance(b"$ ab");
+        let ctrl_c = pending(None, 0, 2, ['a', 'b']);
+        assert!(echoed_glyphs(&ctrl_c, term.state().active_grid()).is_empty());
+    }
+
+    #[test]
+    fn only_long_cursor_moves_trail() {
+        assert!(!should_trail((0, 0), (1, 0)));
+        assert!(!should_trail((0, 0), (0, 1)));
+        assert!(should_trail((0, 0), (2, 0)));
+        assert!(should_trail((4, 3), (4, 1)));
     }
 
     #[test]
