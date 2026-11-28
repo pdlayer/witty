@@ -22,6 +22,65 @@ pub enum PtyError {
     Other(String),
 }
 
+/// Terminal identity variables that must not reach a child of witty.
+///
+/// Programs such as yazi and neovim choose an image protocol and passthrough
+/// behaviour from these markers. An inherited `KONSOLE_VERSION` makes yazi use
+/// Konsole's kitty graphics variant against a terminal that does not speak it.
+/// Rebuilding the environment from a whitelist instead would break tools that
+/// read unrelated variables.
+const FOREIGN_TERMINAL_MARKERS: &[&str] = &[
+    "ALACRITTY_LOG",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "GHOSTTY_BIN_DIR",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_SHELL_FEATURES",
+    "GNOME_TERMINAL_SCREEN",
+    "GNOME_TERMINAL_SERVICE",
+    "ITERM_SESSION_ID",
+    "KITTY_INSTALLATION_DIR",
+    "KITTY_LISTEN_ON",
+    "KITTY_PID",
+    "KITTY_WINDOW_ID",
+    "KONSOLE_DBUS_ACTIVATION_COOKIE",
+    "KONSOLE_DBUS_SERVICE",
+    "KONSOLE_DBUS_SESSION",
+    "KONSOLE_DBUS_WINDOW",
+    "KONSOLE_PROFILE_NAME",
+    "KONSOLE_VERSION",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+    "REX_BIN_DIR",
+    // A child is not inside tmux or screen, so it must not wrap graphics in
+    // their passthrough sequences.
+    "STY",
+    "TABBY_CONFIG_DIRECTORY",
+    "TERMINAL_EMULATOR",
+    "TERMINOLOGY",
+    "TERM_SESSION_ID",
+    "TILIX_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "VSCODE_INJECTION",
+    "VTE_VERSION",
+    "WARP_HONOR_PS1",
+    "WEZTERM_CONFIG_DIR",
+    "WEZTERM_CONFIG_FILE",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "WT_PROFILE_ID",
+    "WT_SESSION",
+    "WT_Session",
+];
+
+fn scrub_foreign_terminal_env(command: &mut CommandBuilder) {
+    for marker in FOREIGN_TERMINAL_MARKERS {
+        command.env_remove(marker);
+    }
+}
+
 pub struct PtySession {
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
@@ -51,6 +110,7 @@ impl PtySession {
             .map_err(|e| PtyError::Other(e.to_string()))?;
 
         let mut command = CommandBuilder::new(program);
+        scrub_foreign_terminal_env(&mut command);
         for arg in args {
             command.arg(arg);
         }
@@ -199,5 +259,28 @@ impl Drop for PtySession {
         // not close the reader's cloned descriptor. Detaching is safe: the
         // thread exits when the descriptor is closed or the process exits.
         self.thread.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubbing_removes_inherited_and_explicit_markers() {
+        let mut command = CommandBuilder::new("sh");
+        // The base environment may not contain any of these markers, so set
+        // one explicitly to keep the assertion meaningful.
+        command.env("KITTY_WINDOW_ID", "1");
+
+        scrub_foreign_terminal_env(&mut command);
+
+        let full: Vec<(&str, &str)> = command.iter_full_env_as_str().collect();
+        for marker in FOREIGN_TERMINAL_MARKERS {
+            assert!(
+                !full.iter().any(|&(key, _)| key == *marker),
+                "{marker} survived the scrub"
+            );
+        }
     }
 }

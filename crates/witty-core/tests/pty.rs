@@ -43,6 +43,42 @@ fn reads_output_and_exit() {
 }
 
 #[test]
+fn the_child_sees_witty_not_the_terminal_witty_runs_in() {
+    let pty = PtySession::spawn("sh", &["-c".into(), "env".into()], 80, 24, 0, 0, || {})
+        .expect("spawn a pty");
+
+    let mut output = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match pty.try_recv() {
+            Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+            Some(PtyEvent::Exit) => break,
+            Some(PtyEvent::Error(error)) => panic!("pty error: {error}"),
+            None => {
+                assert!(Instant::now() < deadline, "timed out waiting for the pty");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    let env = String::from_utf8(output).expect("env output is utf-8");
+    let has = |key: &str| env.lines().any(|line| line.starts_with(&format!("{key}=")));
+    assert!(has("WITTY"), "WITTY is missing:\n{env}");
+    assert!(has("TERM_PROGRAM"), "TERM_PROGRAM is missing:\n{env}");
+    for marker in [
+        "KONSOLE_VERSION",
+        "KONSOLE_DBUS_SERVICE",
+        "KITTY_WINDOW_ID",
+        "VTE_VERSION",
+        "WEZTERM_EXECUTABLE",
+        "TMUX",
+        "WT_SESSION",
+    ] {
+        assert!(!has(marker), "{marker} leaked into the child:\n{env}");
+    }
+}
+
+#[test]
 fn dropping_a_flooded_session_does_not_deadlock() {
     let pty = PtySession::spawn(
         "sh",
