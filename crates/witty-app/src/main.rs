@@ -33,7 +33,7 @@ use witty_render::{
 };
 
 use crate::config::{Config, RendererChoice};
-use crate::input::{Shortcut, encode_key, shortcut};
+use crate::input::{FLAG_EVENT_TYPES, KeyState, Shortcut, encode_key, shortcut};
 use crate::search::SearchState;
 use crate::selection::selection_text;
 
@@ -355,7 +355,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => state.redraw(event_loop),
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+                let flags = state.term.state().keyboard_flags();
+                let release =
+                    event.state == ElementState::Released && flags & FLAG_EVENT_TYPES != 0;
+                if event.state == ElementState::Pressed || release {
                     state.handle_key(event);
                 }
             }
@@ -1389,6 +1392,7 @@ impl State {
         let modifiers = self.modifiers;
         let ctrl = modifiers.control_key();
         let shift = modifiers.shift_key();
+        let released = event.state == ElementState::Released;
 
         if ctrl && shift {
             debug!(
@@ -1399,7 +1403,7 @@ impl State {
             );
         }
 
-        if self.search.active {
+        if !released && self.search.active {
             self.handle_search_key(&event, shift);
             return;
         }
@@ -1407,7 +1411,7 @@ impl State {
         // Match shortcuts against the physical key. On a Russian layout the
         // logical key for Ctrl+Shift+C is `С`, so matching the produced
         // character used to fall through and type it into the shell instead.
-        if let Some(shortcut) = shortcut(event.physical_key, modifiers) {
+        if !released && let Some(shortcut) = shortcut(event.physical_key, modifiers) {
             // Copy/paste/search must not fire on every auto-repeat tick;
             // zooming intentionally repeats while the key is held.
             if event.repeat && !matches!(shortcut, Shortcut::ZoomIn | Shortcut::ZoomOut) {
@@ -1430,7 +1434,7 @@ impl State {
             return;
         }
 
-        if shift {
+        if shift && !released {
             match event.logical_key {
                 Key::Named(NamedKey::PageUp) => {
                     let rows = self.rows();
@@ -1450,7 +1454,7 @@ impl State {
             }
         }
 
-        if ctrl && shift {
+        if ctrl && shift && !released {
             match event.logical_key {
                 Key::Named(NamedKey::Home) => {
                     let history = self.term.state().history_len();
@@ -1467,15 +1471,26 @@ impl State {
             }
         }
 
-        let application_cursor = self.term.state().modes.application_cursor;
-        if let Some(bytes) = encode_key(&event, modifiers, application_cursor) {
+        let state = self.term.state();
+        let application_cursor = state.modes.application_cursor;
+        let flags = state.keyboard_flags();
+        let key_state = if released {
+            KeyState::Release
+        } else if event.repeat {
+            KeyState::Repeat
+        } else {
+            KeyState::Press
+        };
+        if let Some(bytes) = encode_key(&event, modifiers, application_cursor, flags, key_state) {
             self.term.state_mut().reset_scroll();
-            // Only keys the user pressed settle: the shell echoes the character
-            // (or caret notation for a control key) at the cursor, and those
-            // glyphs animate once they land there.
-            self.pending_echo = self.echo_for(&event, modifiers);
-            self.key_sent_at = self.pending_echo.map(|pending| pending.at);
-            self.key_answered = false;
+            if !released {
+                // Only keys the user pressed settle: the shell echoes the
+                // character (or caret notation for a control key) at the
+                // cursor, and those glyphs animate once they land there.
+                self.pending_echo = self.echo_for(&event, modifiers);
+                self.key_sent_at = self.pending_echo.map(|pending| pending.at);
+                self.key_answered = false;
+            }
             self.write_pty(&bytes);
             self.window.request_redraw();
         }

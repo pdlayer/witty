@@ -28,6 +28,12 @@ const MAX_DCS_BYTES: usize = 16 * 1024 * 1024;
 /// bound.
 const MAX_HYPERLINKS: usize = 64 * 1024;
 
+/// Kitty keyboard protocol flags this terminal implements: disambiguate,
+/// event types, all keys as escape codes and associated text.
+const KEYBOARD_FLAGS: u16 = 1 | 2 | 8 | 16;
+/// Deepest keyboard flag stack kept per screen.
+const MAX_KEYBOARD_STACK: usize = 32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseMode {
     Off,
@@ -128,6 +134,9 @@ pub struct TerminalState {
     /// OSC 8 targets, indexed by cell link id minus one.
     hyperlinks: Vec<String>,
     hyperlink_ids: HashMap<String, u32>,
+    /// Kitty keyboard flag stacks, one for the main and one for the
+    /// alternate screen.
+    keyboard: [Vec<u16>; 2],
     pub responses: Vec<Vec<u8>>,
     pub bell: bool,
     pub dirty: bool,
@@ -167,6 +176,7 @@ impl TerminalState {
             pen: Pen::default(),
             hyperlinks: Vec::new(),
             hyperlink_ids: HashMap::new(),
+            keyboard: [Vec::new(), Vec::new()],
             responses: Vec::new(),
             bell: false,
             dirty: true,
@@ -575,6 +585,7 @@ impl TerminalState {
         self.pen = Pen::default();
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
+        self.keyboard = [Vec::new(), Vec::new()];
         self.charsets = [Charset::Ascii; 4];
         self.active_charset = 0;
         self.last_printed = None;
@@ -1196,6 +1207,7 @@ impl TerminalState {
             // exits.
             's' if intermediates.is_empty() => self.grid_mut().save_cursor(),
             'u' if intermediates.is_empty() => self.grid_mut().restore_cursor(),
+            'u' => self.keyboard_control(intermediates.first().copied(), values),
             't' => {
                 // Window manipulation queries. Clients use the pixel sizes to
                 // pick an image size that keeps its aspect ratio.
@@ -1314,6 +1326,57 @@ impl TerminalState {
         id.checked_sub(1)
             .and_then(|index| self.hyperlinks.get(index as usize))
             .map(String::as_str)
+    }
+
+    /// Current kitty keyboard flags for the active screen.
+    pub fn keyboard_flags(&self) -> u16 {
+        self.keyboard[usize::from(self.alt_active)]
+            .last()
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Kitty keyboard protocol state: `CSI > flags u` pushes, `CSI < n u`
+    /// pops, `CSI = flags ; mode u` edits the top and `CSI ? u` reports.
+    fn keyboard_control(&mut self, prefix: Option<u8>, values: &[u16]) {
+        let index = usize::from(self.alt_active);
+        let mut report = None;
+        {
+            let stack = &mut self.keyboard[index];
+            match prefix {
+                Some(b'>') => {
+                    if stack.len() >= MAX_KEYBOARD_STACK {
+                        stack.remove(0);
+                    }
+                    stack.push(values.first().copied().unwrap_or(0) & KEYBOARD_FLAGS);
+                }
+                Some(b'<') => {
+                    let count = values.first().copied().unwrap_or(1).max(1) as usize;
+                    for _ in 0..count {
+                        stack.pop();
+                    }
+                }
+                Some(b'=') => {
+                    let flags = values.first().copied().unwrap_or(0) & KEYBOARD_FLAGS;
+                    let mode = values.get(1).copied().unwrap_or(1);
+                    if stack.is_empty() {
+                        stack.push(0);
+                    }
+                    if let Some(top) = stack.last_mut() {
+                        match mode {
+                            2 => *top |= flags,
+                            3 => *top &= !flags,
+                            _ => *top = flags,
+                        }
+                    }
+                }
+                Some(b'?') => report = Some(stack.last().copied().unwrap_or(0)),
+                _ => {}
+            }
+        }
+        if let Some(flags) = report {
+            self.responses.push(format!("\x1b[?{flags}u").into_bytes());
+        }
     }
 
     fn handle_osc_dynamic_color(&mut self, params: &[&[u8]], code: u16) {

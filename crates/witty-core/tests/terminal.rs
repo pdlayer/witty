@@ -908,3 +908,36 @@ fn erasing_does_not_keep_the_link_and_a_hard_reset_drops_the_table() {
     term.advance(b"\x1bc");
     assert_eq!(term.state().hyperlink(id), None);
 }
+
+#[test]
+fn kitty_keyboard_flags_follow_the_stack() {
+    let mut term = Terminal::new(10, 3, 100);
+    assert_eq!(term.state().keyboard_flags(), 0);
+
+    term.advance(b"\x1b[?u");
+    assert_eq!(term.take_responses(), vec![b"\x1b[?0u".to_vec()]);
+
+    term.advance(b"\x1b[>1u");
+    assert_eq!(term.state().keyboard_flags(), 1);
+    term.advance(b"\x1b[=3;2u");
+    assert_eq!(term.state().keyboard_flags(), 3);
+    term.advance(b"\x1b[>0u");
+    assert_eq!(term.state().keyboard_flags(), 0);
+    term.advance(b"\x1b[<u");
+    assert_eq!(term.state().keyboard_flags(), 3);
+    term.advance(b"\x1b[<2u");
+    assert_eq!(term.state().keyboard_flags(), 0);
+}
+
+#[test]
+fn kitty_keyboard_flags_are_per_screen_and_mask_unsupported_bits() {
+    let mut term = Terminal::new(10, 3, 100);
+    // Alternate keys (bit 2) are not implemented and must not be advertised.
+    term.advance(b"\x1b[>4u");
+    assert_eq!(term.state().keyboard_flags(), 0);
+
+    term.advance(b"\x1b[>1u\x1b[?1049h\x1b[>2u");
+    assert_eq!(term.state().keyboard_flags(), 2);
+    term.advance(b"\x1b[?1049l");
+    assert_eq!(term.state().keyboard_flags(), 1);
+}
