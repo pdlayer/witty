@@ -1,0 +1,15 @@
+[package]
+name = "witty-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+vte.workspace = true
+portable-pty.workspace = true
+unicode-width.workspace = true
+unicode-normalization = "0.1"
+thiserror.workspace = true
+rustix.workspace = true

@@ -1,0 +1,191 @@
+//! PTY spawning, reading and writing.
+
+use std::io::{Read, Write};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use thiserror::Error;
+
+#[derive(Debug)]
+pub enum PtyEvent {
+    Data(Vec<u8>),
+    Exit,
+    Error(String),
+}
+
+#[derive(Debug, Error)]
+pub enum PtyError {
+    #[error("pty io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("pty error: {0}")]
+    Other(String),
+}
+
+pub struct PtySession {
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    child: Box<dyn Child + Send + Sync>,
+    rx: Option<Receiver<PtyEvent>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PtySession {
+    pub fn spawn(
+        program: &str,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, PtyError> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Other(e.to_string()))?;
+
+        let mut command = CommandBuilder::new(program);
+        for arg in args {
+            command.arg(arg);
+        }
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        command.env("WITTY", "1");
+        if let Ok(cwd) = std::env::current_dir() {
+            command.cwd(cwd);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|e| PtyError::Other(e.to_string()))?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Other(e.to_string()))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| PtyError::Other(e.to_string()))?;
+
+        // Bound the queue so a fast producer (for example `yes`) cannot grow
+        // memory without limit; the reader blocks and the PTY applies
+        // backpressure to the child.
+        let (tx, rx) = mpsc::sync_channel(64);
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(PtyEvent::Exit);
+                        wake();
+                        break;
+                    }
+                    Ok(n) => {
+                        let _ = tx.send(PtyEvent::Data(buf[..n].to_vec()));
+                        wake();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send(PtyEvent::Error(e.to_string()));
+                        wake();
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            master: Some(pair.master),
+            writer: Some(writer),
+            child,
+            rx: Some(rx),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), PtyError> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| PtyError::Other("pty is closed".into()))?;
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Process group currently allowed to read from and write to the terminal.
+    ///
+    /// An interactive shell hands the foreground to each job and takes it
+    /// back when that job exits, so a change back to [`Self::shell_pgrp`]
+    /// means the foreground program is gone.
+    #[cfg(unix)]
+    pub fn foreground_pgrp(&self) -> Option<u32> {
+        let raw = self.master.as_ref()?.as_raw_fd()?;
+        // SAFETY: the master keeps this descriptor open for as long as
+        // `self` exists, and the borrow does not outlive the call.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+        rustix::termios::tcgetpgrp(fd)
+            .ok()
+            .map(|pid| pid.as_raw_nonzero().get() as u32)
+    }
+
+    /// Process group of the shell running on the slave side.
+    #[cfg(unix)]
+    pub fn shell_pgrp(&self) -> Option<u32> {
+        self.master
+            .as_ref()?
+            .process_group_leader()
+            .and_then(|pid| u32::try_from(pid).ok())
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), PtyError> {
+        let master = self
+            .master
+            .as_ref()
+            .ok_or_else(|| PtyError::Other("pty is closed".into()))?;
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Other(e.to_string()))
+    }
+
+    pub fn try_recv(&self) -> Option<PtyEvent> {
+        self.rx.as_ref()?.try_recv().ok()
+    }
+
+    pub fn try_wait(&mut self) -> Option<i32> {
+        self.child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|status| status.exit_code() as i32)
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.writer.take();
+        self.master.take();
+        // Disconnect the bounded channel first: the reader may be blocked in
+        // `send` when the window is closed during a flood of output.
+        self.rx.take();
+        // Do not join the reader. A grandchild that inherited the slave side
+        // can keep `read` blocked forever, and closing the master here does
+        // not close the reader's cloned descriptor. Detaching is safe: the
+        // thread exits when the descriptor is closed or the process exits.
+        self.thread.take();
+    }
+}

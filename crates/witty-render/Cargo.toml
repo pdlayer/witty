@@ -1,0 +1,19 @@
+[package]
+name = "witty-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+witty-core.workspace = true
+witty-font.workspace = true
+vulkano.workspace = true
+softbuffer.workspace = true
+winit.workspace = true
+raw-window-handle.workspace = true
+bytemuck.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+

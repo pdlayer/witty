@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=witty
+GenericName=Terminal Emulator
+Comment=A GPU-rendered terminal emulator for Linux
+TryExec=witty
+Exec=witty
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;console;shell;command;commandline;prompt;tty;pty;
+StartupWMClass=witty
+X-TerminalArgExec=-e

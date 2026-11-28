@@ -1,0 +1,552 @@
+use witty_core::color::{Color, Palette, parse_color};
+use witty_core::grid::RowRef;
+use witty_core::term::{MouseEncoding, MouseMode, Terminal};
+
+fn text(term: &Terminal, y: usize) -> String {
+    term.state()
+        .active_grid()
+        .row(y)
+        .iter()
+        .filter(|cell| !cell.continuation)
+        .map(|cell| cell.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn prints_text_and_advances_cursor() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"hello");
+
+    assert_eq!(text(&term, 0), "hello");
+    let cursor = term.state().active_grid().cursor;
+    assert_eq!((cursor.x, cursor.y), (5, 0));
+}
+
+#[test]
+fn handles_carriage_return_and_linefeed() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"one\r\ntwo");
+
+    assert_eq!(text(&term, 0), "one");
+    assert_eq!(text(&term, 1), "two");
+    assert_eq!(term.state().active_grid().cursor.y, 1);
+}
+
+#[test]
+fn applies_sgr_attributes_and_colors() {
+    let mut term = Terminal::new(20, 2, 100);
+    term.advance(b"\x1b[1;31mred\x1b[0m plain");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(0, 0).ch, 'r');
+    assert_eq!(grid.cell(0, 0).fg, Color::Indexed(1));
+    assert!(grid.cell(0, 0).attrs.bold);
+    assert_eq!(grid.cell(4, 0).ch, 'p');
+    assert_eq!(grid.cell(4, 0).fg, Color::Default);
+    assert!(!grid.cell(4, 0).attrs.bold);
+}
+
+#[test]
+fn applies_extended_colors() {
+    let mut term = Terminal::new(20, 2, 100);
+    term.advance(b"\x1b[38;2;10;20;30mT\x1b[38;5;196mI\x1b[48;2;1;2;3mB");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(0, 0).fg, Color::Rgb(10, 20, 30));
+    assert_eq!(grid.cell(1, 0).fg, Color::Indexed(196));
+    assert_eq!(grid.cell(2, 0).bg, Color::Rgb(1, 2, 3));
+}
+
+#[test]
+fn handles_wide_characters() {
+    let mut term = Terminal::new(5, 2, 100);
+    term.advance("a你b".as_bytes());
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(0, 0).ch, 'a');
+    assert_eq!(grid.cell(1, 0).ch, '你');
+    assert!(grid.cell(1, 0).wide);
+    assert!(grid.cell(2, 0).continuation);
+    assert_eq!(grid.cell(3, 0).ch, 'b');
+    assert_eq!(grid.cursor.x, 4);
+}
+
+#[test]
+fn overwriting_half_of_a_wide_char_clears_the_pair() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance("你a".as_bytes());
+    term.advance(b"\r");
+    term.advance(b"x");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(0, 0).ch, 'x');
+    assert!(!grid.cell(0, 0).wide);
+    assert!(!grid.cell(1, 0).continuation);
+    assert_eq!(grid.cell(2, 0).ch, 'a');
+}
+
+#[test]
+fn overwriting_the_continuation_clears_the_lead() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance("你a".as_bytes());
+    term.advance(b"\x1b[1;2H");
+    term.advance(b"x");
+
+    let grid = term.state().active_grid();
+    assert!(!grid.cell(0, 0).wide);
+    assert_eq!(grid.cell(1, 0).ch, 'x');
+    assert_eq!(grid.cell(2, 0).ch, 'a');
+}
+
+#[test]
+fn erasing_from_a_continuation_clears_the_lead() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance("a你b".as_bytes());
+    term.advance(b"\x1b[1;3H");
+    term.advance(b"\x1b[K");
+
+    let grid = term.state().active_grid();
+    assert!(!grid.cell(1, 0).wide);
+    assert!(!grid.cell(2, 0).continuation);
+    assert_eq!(text(&term, 0), "a");
+}
+
+#[test]
+fn inserting_at_a_continuation_removes_the_orphan() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance("a你b".as_bytes());
+    term.advance(b"\x1b[1;3H");
+    term.advance(b"\x1b[1@");
+
+    let grid = term.state().active_grid();
+    assert!(!grid.cell(1, 0).wide);
+    assert!(!grid.cell(3, 0).continuation);
+    assert_eq!(grid.cell(4, 0).ch, 'b');
+}
+
+#[test]
+fn deleting_a_wide_lead_removes_the_orphan_continuation() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance("a你b".as_bytes());
+    term.advance(b"\x1b[1;2H");
+    term.advance(b"\x1b[1P");
+
+    let grid = term.state().active_grid();
+    assert!(!grid.cell(1, 0).continuation);
+    assert_eq!(grid.cell(2, 0).ch, 'b');
+}
+
+#[test]
+fn clips_a_wide_char_at_the_right_margin_without_autowrap() {
+    let mut term = Terminal::new(3, 2, 100);
+    term.advance(b"\x1b[?7l");
+    term.advance("ab你".as_bytes());
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(2, 0).ch, '你');
+    assert!(!grid.cell(2, 0).wide);
+    assert_eq!(grid.cursor.x, 2);
+}
+
+#[test]
+fn wraps_at_the_right_margin() {
+    let mut term = Terminal::new(3, 2, 100);
+    term.advance(b"abcd");
+
+    assert_eq!(text(&term, 0), "abc");
+    assert_eq!(text(&term, 1), "d");
+    assert_eq!(term.state().active_grid().cursor.y, 1);
+}
+
+#[test]
+fn scrolls_and_preserves_history() {
+    let mut term = Terminal::new(5, 2, 100);
+    term.advance(b"a\r\nb\r\nc");
+
+    assert_eq!(text(&term, 0), "b");
+    assert_eq!(text(&term, 1), "c");
+    assert_eq!(term.state().history_len(), 1);
+    assert_eq!(term.state().history_row(0).unwrap().get(0).ch, 'a');
+}
+
+#[test]
+fn enforces_the_scrollback_limit() {
+    let mut term = Terminal::new(8, 2, 2);
+    term.advance(b"1\r\n2\r\n3\r\n4\r\n5");
+
+    assert_eq!(term.state().history_len(), 2);
+}
+
+#[test]
+fn switches_to_the_alternate_screen() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"main");
+    term.advance(b"\x1b[?1049h");
+    assert!(term.state().alt_active);
+    term.advance(b"alt");
+    assert_eq!(text(&term, 0), "alt");
+
+    term.advance(b"\x1b[?1049l");
+    assert!(!term.state().alt_active);
+    assert_eq!(text(&term, 0), "main");
+    assert_eq!(term.state().active_grid().cursor.x, 4);
+}
+
+#[test]
+fn moves_the_cursor_with_csi() {
+    let mut term = Terminal::new(10, 5, 100);
+    term.advance(b"\x1b[2;3H");
+    assert_eq!(
+        (
+            term.state().active_grid().cursor.x,
+            term.state().active_grid().cursor.y
+        ),
+        (2, 1)
+    );
+
+    term.advance(b"\x1b[4A");
+    assert_eq!(term.state().active_grid().cursor.y, 0);
+}
+
+#[test]
+fn erases_within_the_line_and_display() {
+    let mut term = Terminal::new(8, 3, 100);
+    term.advance(b"abcdef\x1b[3D\x1b[K");
+    assert_eq!(text(&term, 0), "abc");
+    assert_eq!(term.state().active_grid().cell(3, 0).ch, ' ');
+
+    term.advance(b"\x1b[2J");
+    assert_eq!(text(&term, 0), "");
+    assert_eq!(text(&term, 1), "");
+}
+
+#[test]
+fn respects_a_scroll_region() {
+    let mut term = Terminal::new(5, 4, 100);
+    term.advance(b"header");
+    term.advance(b"\x1b[2;3r");
+    term.advance(b"\x1b[2;1H");
+    term.advance(b"a\r\nb\r\nc");
+
+    assert_eq!(text(&term, 0), "heade");
+    assert_eq!(text(&term, 1), "b");
+    assert_eq!(text(&term, 2), "c");
+}
+
+#[test]
+fn resizes_and_keeps_the_visible_cells() {
+    let mut term = Terminal::new(6, 3, 100);
+    term.advance(b"abc\r\ndef");
+    term.resize(10, 4);
+
+    assert_eq!(text(&term, 0), "abc");
+    assert_eq!(text(&term, 1), "def");
+    assert_eq!(term.state().active_grid().cols, 10);
+    assert_eq!(term.state().active_grid().rows, 4);
+}
+
+#[test]
+fn updates_the_title_from_osc() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]0;witty demo\x07");
+    assert_eq!(term.state().title, "witty demo");
+
+    term.advance(b"\x1b]2;another\x07");
+    assert_eq!(term.state().title, "another");
+}
+
+#[test]
+fn reads_the_clipboard_from_osc_52() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(term.state_mut().take_clipboard().as_deref(), Some("hello"));
+    assert!(term.state_mut().take_clipboard().is_none());
+}
+
+#[test]
+fn tracks_mouse_and_paste_modes() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b[?1000h");
+    assert_eq!(term.state().modes.mouse_mode, MouseMode::Click);
+    term.advance(b"\x1b[?1002h");
+    assert_eq!(term.state().modes.mouse_mode, MouseMode::Drag);
+    term.advance(b"\x1b[?1003h");
+    assert_eq!(term.state().modes.mouse_mode, MouseMode::Motion);
+    term.advance(b"\x1b[?1006h");
+    assert_eq!(term.state().modes.mouse_encoding, MouseEncoding::Sgr);
+    term.advance(b"\x1b[?2004h");
+    assert!(term.state().modes.bracketed_paste);
+
+    term.advance(b"\x1b[?1003l\x1b[?2004l");
+    assert_eq!(term.state().modes.mouse_mode, MouseMode::Off);
+    assert!(!term.state().modes.bracketed_paste);
+}
+
+#[test]
+fn reports_the_cursor_position() {
+    let mut term = Terminal::new(10, 5, 100);
+    term.advance(b"\x1b[2;3H\x1b[6n");
+    let responses = term.take_responses();
+    assert_eq!(responses, vec![b"\x1b[2;3R".to_vec()]);
+}
+
+#[test]
+fn plain_text_never_yields_control_codes() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"plain text");
+    assert_eq!(text(&term, 0), "plain text");
+}
+
+#[test]
+fn parses_x11_colors() {
+    assert_eq!(parse_color(b"#fff"), Some([255, 255, 255]));
+    assert_eq!(parse_color(b"#102030"), Some([16, 32, 48]));
+    assert_eq!(parse_color(b"rgb:ff/00/80"), Some([255, 0, 128]));
+    assert_eq!(parse_color(b"rgb:f/0/8"), Some([255, 0, 136]));
+    assert_eq!(parse_color(b"not-a-color"), None);
+    assert_eq!(parse_color(b"#12345"), None);
+}
+
+#[test]
+fn resolves_the_indexed_palette() {
+    let palette = Palette::default();
+    assert_eq!(palette.indexed(1), [0xcd, 0x31, 0x31]);
+    assert_eq!(palette.indexed(16), [0, 0, 0]);
+    assert_eq!(palette.indexed(196), [255, 0, 0]);
+    assert_eq!(palette.indexed(232), [8, 8, 8]);
+    assert_eq!(palette.indexed(244), [128, 128, 128]);
+    assert_eq!(palette.indexed(255), [238, 238, 238]);
+}
+
+#[test]
+fn sgr_21_is_double_underline_not_bold_reset() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b[1;21mX");
+    let cell = *term.state().active_grid().cell(0, 0);
+    assert!(cell.attrs.bold);
+    assert!(cell.attrs.underline);
+    assert!(cell.attrs.double_underline);
+    assert!(!cell.attrs.italic);
+}
+
+#[test]
+fn xterm_private_sequences_are_not_sgr() {
+    // xterm's modifyOtherKeys (`CSI > 4 ; 1 m`) and similar private sequences
+    // start with `>`; they must not turn on underline and bold.
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b[>4;1mX");
+    let cell = *term.state().active_grid().cell(0, 0);
+    assert!(!cell.attrs.underline);
+    assert!(!cell.attrs.bold);
+
+    term.advance(b"\x1b[0m\x1b[4mY");
+    let cell = *term.state().active_grid().cell(1, 0);
+    assert!(cell.attrs.underline);
+}
+
+#[test]
+fn sgr_colon_subparameters_do_not_leak_into_other_attributes() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b[4:3mX");
+    let cell = *term.state().active_grid().cell(0, 0);
+    assert!(cell.attrs.underline);
+    assert!(!cell.attrs.italic);
+
+    term.advance(b"\x1b[0m\x1b[38:2::1:2:3mY");
+    let cell = *term.state().active_grid().cell(1, 0);
+    assert_eq!(cell.fg, Color::Rgb(1, 2, 3));
+
+    term.advance(b"\x1b[0m\x1b[38;5;9mZ");
+    let cell = *term.state().active_grid().cell(2, 0);
+    assert_eq!(cell.fg, Color::Indexed(9));
+}
+
+#[test]
+fn osc_colour_queries_are_answered() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]10;?\x07");
+    let responses = term.take_responses();
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].starts_with(b"\x1b]10;rgb:"));
+
+    term.advance(b"\x1b]4;1;?\x07");
+    let responses = term.take_responses();
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].starts_with(b"\x1b]4;1;rgb:"));
+}
+
+#[test]
+fn osc_clipboard_queries_round_trip() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]52;c;aGk=\x07");
+    assert_eq!(term.state().clipboard.as_deref(), Some("hi"));
+
+    term.advance(b"\x1b]52;c;?\x07");
+    let responses = term.take_responses();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0], b"\x1b]52;c;aGk=\x1b\\");
+}
+
+#[test]
+fn full_reset_restores_the_default_palette_and_clipboard() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]4;1;rgb:ff/00/00\x07");
+    term.advance(b"\x1b]52;c;aGk=\x07");
+    term.advance(b"\x1bc");
+
+    let state = term.state();
+    assert_eq!(state.palette.ansi[1], Palette::default().ansi[1]);
+    assert!(state.clipboard.is_none());
+}
+
+#[test]
+fn decstr_keeps_the_alternate_screen_active() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"\x1b[?1049h");
+    assert!(term.state().alt_active);
+    term.advance(b"\x1b[!p");
+    assert!(term.state().alt_active);
+    term.advance(b"\x1b[?1049l");
+    assert!(!term.state().alt_active);
+}
+
+#[test]
+fn only_1049_restores_the_main_cursor() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"abc");
+    let saved = term.state().active_grid().cursor;
+
+    term.advance(b"\x1b[?47h");
+    term.advance(b"\x1b[2;1H");
+    term.advance(b"\x1b[?47l");
+    assert_eq!(term.state().active_grid().cursor, saved);
+}
+
+#[test]
+fn combining_marks_attach_to_the_previous_cell() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance("e\u{0301}x".as_bytes());
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(0, 0).ch, 'é');
+    assert_eq!(grid.cell(1, 0).ch, 'x');
+    assert_eq!(grid.cursor.x, 2);
+}
+
+#[test]
+fn writes_past_the_materialized_prefix() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"ab");
+    term.advance(b"\x1b[1;6H");
+    term.advance(b"c");
+
+    assert_eq!(text(&term, 0), "ab   c");
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(2, 0).ch, ' ');
+    assert_eq!(grid.cell(5, 0).ch, 'c');
+}
+
+#[test]
+fn default_pen_erase_truncates_the_row() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"abcdef");
+    term.advance(b"\x1b[1;4H\x1b[K");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.row(0).len(), 3);
+    assert_eq!(text(&term, 0), "abc");
+
+    term.advance(b"\x1b[1;1Hxy");
+    assert_eq!(text(&term, 0), "xyc");
+}
+
+#[test]
+fn colored_erase_materializes_the_tail() {
+    let mut term = Terminal::new(6, 2, 100);
+    term.advance(b"\x1b[41m\x1b[K");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.row(0).len(), 6);
+    for x in 0..6 {
+        assert_eq!(grid.cell(x, 0).bg, Color::Indexed(1));
+    }
+}
+
+#[test]
+fn colored_blank_rows_keep_their_background_in_history() {
+    let mut term = Terminal::new(5, 2, 10);
+    term.advance(b"\x1b[41m\x1b[2J\x1b[H\r\n\r\n");
+
+    let state = term.state();
+    assert_eq!(state.history_len(), 1);
+    let row = state.history_row(0).unwrap();
+    assert_eq!(row.get(0).bg, Color::Indexed(1));
+    assert_eq!(row.get(4).bg, Color::Indexed(1));
+}
+
+#[test]
+fn wide_characters_survive_the_scrollback_boundary() {
+    let mut term = Terminal::new(4, 2, 10);
+    term.advance("ab你\r\n\r\nx".as_bytes());
+
+    let row = term.state().history_row(0).unwrap();
+    assert_eq!(row.get(2).ch, '你');
+    assert!(row.get(2).wide);
+    assert!(row.get(3).continuation);
+}
+
+#[test]
+fn plain_rows_are_compacted_in_history() {
+    let mut term = Terminal::new(20, 2, 10);
+    term.advance(b"hello\r\nworld\r\n");
+
+    let row = term.state().history_row(0).unwrap();
+    assert!(matches!(row, RowRef::Plain(_)));
+    assert_eq!(row.len(), 5);
+    assert_eq!(row.get(0).ch, 'h');
+    assert_eq!(row.get(10).ch, ' ');
+}
+
+#[test]
+fn plain_history_survives_resize() {
+    let mut term = Terminal::new(10, 2, 10);
+    term.advance(b"abc\r\ndef\r\n");
+    term.resize(20, 3);
+
+    let row = term.state().history_row(0).unwrap();
+    assert_eq!(row.len(), 3);
+    assert_eq!(row.get(15).ch, ' ');
+}
+
+#[test]
+fn colored_insert_on_an_empty_row_paints_only_the_inserted_cells() {
+    let mut term = Terminal::new(6, 2, 10);
+    term.advance(b"\x1b[41m\x1b[1;3H\x1b[2@");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(2, 0).bg, Color::Indexed(1));
+    assert_eq!(grid.cell(3, 0).bg, Color::Indexed(1));
+    assert_eq!(grid.cell(0, 0).bg, Color::Default);
+    assert_eq!(grid.cell(4, 0).bg, Color::Default);
+}
+
+#[test]
+fn colored_delete_on_an_empty_row_paints_the_vacated_tail() {
+    let mut term = Terminal::new(6, 2, 10);
+    term.advance(b"\x1b[41m\x1b[1P");
+
+    let grid = term.state().active_grid();
+    assert_eq!(grid.cell(5, 0).bg, Color::Indexed(1));
+    for x in 0..5 {
+        assert_eq!(grid.cell(x, 0).bg, Color::Default);
+    }
+}
+
+#[test]
+fn default_insert_on_an_empty_row_keeps_it_lazy() {
+    let mut term = Terminal::new(6, 2, 10);
+    term.advance(b"\x1b[1;3H\x1b[2@");
+
+    assert_eq!(term.state().active_grid().row(0).len(), 0);
+}

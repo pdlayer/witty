@@ -1,0 +1,1304 @@
+//! witty: a Vulkan-rendered terminal emulator.
+
+mod config;
+mod config_tui;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod dnd;
+mod input;
+mod search;
+mod selection;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use arboard::Clipboard;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use tracing::{debug, error, info, trace, warn};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, Window};
+
+use witty_core::pty::{PtyEvent, PtySession};
+use witty_core::term::{MouseEncoding, MouseMode, Terminal};
+use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
+use witty_render::{
+    CpuRenderer, Frame, FrameBuilder, FrameOptions, GpuRenderer, SearchBar, Selection,
+};
+
+use crate::config::{Config, RendererChoice};
+use crate::input::{Shortcut, encode_key, shortcut};
+use crate::search::SearchState;
+use crate::selection::selection_text;
+
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// Maximum PTY bytes parsed before yielding back to the event loop.
+const PTY_BATCH_BYTES: usize = 128 * 1024;
+/// Maximum number of PTY reads handled in one batch.
+const PTY_BATCH_EVENTS: usize = 64;
+
+#[derive(Debug)]
+enum UserEvent {
+    Wake,
+    /// A drag operation entered or left the window.
+    DragHover(bool),
+    /// Files were dropped onto the window by the Wayland drag-and-drop
+    /// adapter (the X11 backend reports drops through `WindowEvent`).
+    DroppedFiles(Vec<PathBuf>),
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,witty=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("config") => return config_tui::run(Config::path()),
+        Some("--version" | "-V") => {
+            println!("witty {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            print_help();
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let config_path = Config::path();
+    let config = Config::load(&config_path);
+
+    let command = if let Some(position) = args
+        .iter()
+        .position(|arg| arg == "-e" || arg == "--execute")
+    {
+        let program = args
+            .get(position + 1)
+            .cloned()
+            .ok_or_else(|| anyhow!("-e requires a command to run"))?;
+        Some((program, args[position + 2..].to_vec()))
+    } else if !args.is_empty() {
+        print_help();
+        return Ok(());
+    } else {
+        None
+    };
+
+    run_gui(config, config_path, command)
+}
+
+fn print_help() {
+    println!(
+        "witty {version}\n\
+         \n\
+         USAGE:\n    \
+             witty [OPTIONS]\n    \
+             witty config\n\
+         \n\
+         OPTIONS:\n    \
+             -e, --execute <COMMAND> [ARGS...]  run a command instead of the shell\n    \
+             -h, --help                         print this help\n    \
+             -V, --version                      print the version\n\
+         \n\
+         CONFIG:\n    \
+             {path}\n\
+         \n\
+         KEY BINDINGS:\n    \
+             Ctrl+Shift+C / V     copy, paste\n    \
+             Ctrl+Shift+F         search scrollback\n    \
+             Ctrl+Shift+ +/-      font size\n    \
+             Shift+PageUp/Down    scroll\n    \
+             Shift+Insert         paste",
+        version = env!("CARGO_PKG_VERSION"),
+        path = Config::path().display(),
+    );
+}
+
+fn run_gui(
+    config: Config,
+    config_path: PathBuf,
+    command: Option<(String, Vec<String>)>,
+) -> Result<()> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let proxy = event_loop.create_proxy();
+    let mut app = App {
+        config,
+        config_path,
+        command,
+        proxy,
+        state: None,
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+struct App {
+    config: Config,
+    config_path: PathBuf,
+    command: Option<(String, Vec<String>)>,
+    proxy: EventLoopProxy<UserEvent>,
+    state: Option<State>,
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        match State::new(
+            self.config.clone(),
+            self.config_path.clone(),
+            self.command.clone(),
+            self.proxy.clone(),
+            event_loop,
+        ) {
+            Ok(state) => {
+                state.window.request_redraw();
+                self.state = Some(state);
+            }
+            Err(error) => {
+                error!("failed to start: {error:#}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The adapter talks to winit's Wayland display, so it must be torn
+        // down before the event loop disconnects it.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(state) = self.state.as_mut() {
+            state.dnd = None;
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if window_id != state.window.id() {
+            return;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                state.resize(size);
+                state.window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                state.scale_changed(scale_factor)
+            }
+            WindowEvent::RedrawRequested => state.redraw(event_loop),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed {
+                    state.handle_key(event);
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                state.modifiers = modifiers.state();
+            }
+            WindowEvent::CursorMoved { position, .. } => state.cursor_moved(position),
+            WindowEvent::MouseInput {
+                state: element,
+                button,
+                ..
+            } => {
+                state.mouse_button(element, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => state.wheel(delta),
+            WindowEvent::Focused(focused) => {
+                state.focused = focused;
+                state.blink_on = true;
+                state.next_blink = Instant::now() + BLINK_INTERVAL;
+                state.window.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => state.ime_commit(text),
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                state.preedit = if text.is_empty() { None } else { Some(text) };
+                state.window.request_redraw();
+            }
+            WindowEvent::Occluded(true) => state.blink_on = false,
+            WindowEvent::Occluded(false) => state.blink_on = true,
+            WindowEvent::HoveredFile(_) => state.window.set_cursor(CursorIcon::Copy),
+            WindowEvent::HoveredFileCancelled => state.window.set_cursor(CursorIcon::Text),
+            WindowEvent::DroppedFile(path) => {
+                state.window.set_cursor(CursorIcon::Text);
+                state.drop_paths(std::slice::from_ref(&path));
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            // Coalesce PTY wakeups into one redraw request. Draining here
+            // instead would let a fast producer starve `RedrawRequested`
+            // forever.
+            UserEvent::Wake => state.pty_activity = true,
+            UserEvent::DragHover(hover) => {
+                state.window.set_cursor(if hover {
+                    CursorIcon::Copy
+                } else {
+                    CursorIcon::Text
+                });
+            }
+            UserEvent::DroppedFiles(paths) => {
+                state.window.set_cursor(CursorIcon::Text);
+                state.drop_paths(&paths);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if state.exit_requested {
+            event_loop.exit();
+            return;
+        }
+        if state.pty_activity || state.pty_pending {
+            state.pty_activity = false;
+            state.window.request_redraw();
+        }
+        if !state.config.cursor_blink || !state.focused {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
+        let now = Instant::now();
+        if now >= state.next_blink {
+            state.blink_on = !state.blink_on;
+            state.next_blink = now + BLINK_INTERVAL;
+            state.window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_blink));
+    }
+}
+
+enum Renderer {
+    Gpu(Box<GpuRenderer>),
+    Cpu(CpuRenderer),
+}
+
+fn create_renderer(config: &Config, window: Arc<Window>, atlas: &Atlas) -> Result<Renderer> {
+    let choice = std::env::var("WITTY_RENDERER")
+        .ok()
+        .and_then(|value| RendererChoice::parse(&value))
+        .unwrap_or(config.renderer);
+
+    if choice == RendererChoice::Cpu {
+        info!("using the software renderer");
+        return CpuRenderer::new(window)
+            .map(Renderer::Cpu)
+            .map_err(|error| anyhow!("failed to create the software renderer: {error}"));
+    }
+
+    match GpuRenderer::new(window.clone(), atlas) {
+        Ok(gpu) => Ok(Renderer::Gpu(Box::new(gpu))),
+        Err(error) if choice == RendererChoice::Gpu => {
+            Err(anyhow!("failed to create the Vulkan renderer: {error:#}"))
+        }
+        Err(error) => {
+            warn!("Vulkan renderer unavailable ({error:#}); falling back to software");
+            CpuRenderer::new(window)
+                .map(Renderer::Cpu)
+                .map_err(|error| anyhow!("failed to create the software renderer: {error}"))
+        }
+    }
+}
+
+/// winit 0.30 does not implement `wl_data_device` drag-and-drop on Wayland,
+/// so witty drives the protocol itself on the existing display connection.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn create_dnd(
+    window: &Window,
+    event_loop: &ActiveEventLoop,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Option<dnd::WaylandDnd> {
+    debug!("drag-and-drop: initialising");
+    let display = match event_loop.display_handle() {
+        Ok(handle) => match handle.as_raw() {
+            RawDisplayHandle::Wayland(display) => display.display.as_ptr(),
+            _ => {
+                debug!("drag-and-drop: not a Wayland display");
+                return None;
+            }
+        },
+        Err(error) => {
+            debug!("drag-and-drop disabled: {error}");
+            return None;
+        }
+    };
+    let surface = match window.window_handle() {
+        Ok(handle) => match handle.as_raw() {
+            RawWindowHandle::Wayland(window) => window.surface.as_ptr(),
+            _ => {
+                debug!("drag-and-drop: not a Wayland surface");
+                return None;
+            }
+        },
+        Err(error) => {
+            debug!("drag-and-drop disabled: {error}");
+            return None;
+        }
+    };
+    dnd::WaylandDnd::new(display, surface, proxy)
+}
+
+impl Renderer {
+    fn render(
+        &mut self,
+        frame: &Frame,
+        atlas: &Atlas,
+        atlas_dirty: Option<DirtyRect>,
+    ) -> Result<()> {
+        match self {
+            Renderer::Gpu(gpu) => gpu.render(frame, atlas, atlas_dirty),
+            Renderer::Cpu(cpu) => cpu
+                .render(frame, atlas)
+                .map_err(|error| anyhow!("software renderer failed: {error}")),
+        }
+    }
+
+    fn reset_atlas(&mut self) {
+        if let Renderer::Gpu(gpu) = self {
+            gpu.reset_atlas();
+        }
+    }
+
+    fn notify_resized(&mut self) {
+        if let Renderer::Gpu(gpu) = self {
+            gpu.notify_resized();
+        }
+    }
+}
+
+struct State {
+    window: Arc<Window>,
+    config: Config,
+    /// Font size from the config; `Ctrl+Shift+0` returns to it.
+    base_font_size: f32,
+    #[allow(dead_code)]
+    config_path: PathBuf,
+    fonts: FontSet,
+    frame_builder: FrameBuilder,
+    renderer: Renderer,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    dnd: Option<dnd::WaylandDnd>,
+    term: Terminal,
+    pty: Option<PtySession>,
+    #[cfg(unix)]
+    shell_pgrp: Option<u32>,
+    #[cfg(unix)]
+    foreground_pgrp: Option<u32>,
+    padding: f32,
+    last_size: PhysicalSize<u32>,
+    perf_frames: u32,
+    perf_build: Duration,
+    perf_render: Duration,
+    ime_area: Option<(f64, f64, u32, u32)>,
+    pty_pending: bool,
+    pty_activity: bool,
+    exit_requested: bool,
+    selection: Option<Selection>,
+    selecting: bool,
+    mouse_pos: PhysicalPosition<f64>,
+    mouse_down: bool,
+    modifiers: ModifiersState,
+    preedit: Option<String>,
+    search: SearchState,
+    last_search_refresh: Option<Instant>,
+    search_stale: bool,
+    clipboard: Option<Clipboard>,
+    focused: bool,
+    blink_on: bool,
+    next_blink: Instant,
+    title: String,
+}
+
+impl State {
+    fn new(
+        config: Config,
+        config_path: PathBuf,
+        command: Option<(String, Vec<String>)>,
+        proxy: EventLoopProxy<UserEvent>,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<Self> {
+        let attributes = Window::default_attributes()
+            .with_title("witty")
+            .with_inner_size(LogicalSize::new(
+                config.window.width as f64,
+                config.window.height as f64,
+            ))
+            .with_min_inner_size(LogicalSize::new(320.0, 200.0));
+        let attributes = if config.window.decorations {
+            attributes
+        } else {
+            attributes.with_decorations(false)
+        };
+
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        window.set_ime_allowed(true);
+        window.set_cursor(CursorIcon::Text);
+
+        let scale = window.scale_factor() as f32;
+        let fonts = build_fonts(&config, scale)?;
+        let padding = config.window.padding as f32 * scale;
+        let (cols, rows) = compute_grid(window.inner_size(), &fonts, padding);
+
+        let mut term = Terminal::new(cols, rows, config.scrollback);
+        term.state_mut().palette = config.palette();
+
+        let (program, args) = command.unwrap_or_else(|| (config.shell_program(), Vec::new()));
+        // Bring the renderer up before the shell starts producing output, so a
+        // slow Vulkan initialization cannot stall the first PTY batches.
+        let renderer = create_renderer(&config, window.clone(), fonts.atlas())?;
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let dnd = create_dnd(&window, event_loop, proxy.clone());
+
+        let pty = PtySession::spawn(&program, &args, cols as u16, rows as u16, move || {
+            let _ = proxy.send_event(UserEvent::Wake);
+        })
+        .with_context(|| format!("failed to spawn {program}"))?;
+
+        #[cfg(unix)]
+        let shell_pgrp = pty.shell_pgrp();
+        #[cfg(unix)]
+        let foreground_pgrp = pty.foreground_pgrp();
+
+        let clipboard = match Clipboard::new() {
+            Ok(clipboard) => Some(clipboard),
+            Err(error) => {
+                warn!("clipboard unavailable: {error}");
+                None
+            }
+        };
+
+        info!(
+            cols,
+            rows,
+            scale,
+            font = fonts.family(),
+            gpu = matches!(renderer, Renderer::Gpu(_)),
+            "witty started"
+        );
+
+        Ok(Self {
+            base_font_size: config.font.size,
+            window,
+            config,
+            config_path,
+            fonts,
+            frame_builder: FrameBuilder::new(),
+            renderer,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            dnd,
+            term,
+            pty: Some(pty),
+            #[cfg(unix)]
+            shell_pgrp,
+            #[cfg(unix)]
+            foreground_pgrp,
+            padding,
+            last_size: PhysicalSize::new(0, 0),
+            perf_frames: 0,
+            perf_build: Duration::ZERO,
+            perf_render: Duration::ZERO,
+            ime_area: None,
+            pty_pending: false,
+            pty_activity: false,
+            exit_requested: false,
+            selection: None,
+            selecting: false,
+            mouse_pos: PhysicalPosition::new(0.0, 0.0),
+            mouse_down: false,
+            modifiers: ModifiersState::empty(),
+            preedit: None,
+            search: SearchState::default(),
+            last_search_refresh: None,
+            search_stale: false,
+            clipboard,
+            focused: true,
+            blink_on: true,
+            next_blink: Instant::now() + BLINK_INTERVAL,
+            title: String::new(),
+        })
+    }
+
+    fn rows(&self) -> usize {
+        self.term.state().active_grid().rows
+    }
+
+    fn cols(&self) -> usize {
+        self.term.state().active_grid().cols
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if size == self.last_size {
+            return;
+        }
+        self.last_size = size;
+        self.renderer.notify_resized();
+
+        let (cols, rows) = compute_grid(size, &self.fonts, self.padding);
+        if cols != self.cols() || rows != self.rows() {
+            self.term.resize(cols, rows);
+            if let Some(pty) = &mut self.pty
+                && let Err(error) = pty.resize(cols as u16, rows as u16)
+            {
+                warn!("failed to resize pty: {error}");
+            }
+            debug!(cols, rows, "grid resized");
+        }
+    }
+
+    fn scale_changed(&mut self, scale_factor: f64) {
+        let scale = scale_factor as f32;
+        match build_fonts(&self.config, scale) {
+            Ok(fonts) => {
+                self.fonts = fonts;
+                self.padding = self.config.window.padding as f32 * scale;
+                self.renderer.reset_atlas();
+                self.last_size = PhysicalSize::new(0, 0);
+                self.resize(self.window.inner_size());
+                self.window.request_redraw();
+            }
+            Err(error) => warn!("failed to reload fonts after scale change: {error:#}"),
+        }
+    }
+
+    fn rebuild_fonts(&mut self) {
+        let scale = self.window.scale_factor() as f32;
+        match build_fonts(&self.config, scale) {
+            Ok(fonts) => {
+                self.fonts = fonts;
+                self.padding = self.config.window.padding as f32 * scale;
+                self.renderer.reset_atlas();
+                self.last_size = PhysicalSize::new(0, 0);
+                self.resize(self.window.inner_size());
+                self.window.request_redraw();
+            }
+            Err(error) => warn!("failed to rebuild fonts: {error:#}"),
+        }
+    }
+
+    fn drain_pty(&mut self) -> bool {
+        let parse_started = Instant::now();
+        let mut received = false;
+        let mut exited = false;
+        let mut bytes = 0;
+        let mut events = 0;
+        let mut pending = false;
+
+        while let Some(pty) = self.pty.as_ref() {
+            if bytes >= PTY_BATCH_BYTES || events >= PTY_BATCH_EVENTS {
+                pending = true;
+                break;
+            }
+            let Some(event) = pty.try_recv() else {
+                break;
+            };
+            events += 1;
+            match event {
+                PtyEvent::Data(data) => {
+                    bytes += data.len();
+                    self.term.advance(&data);
+                    received = true;
+                }
+                PtyEvent::Exit => {
+                    exited = true;
+                    break;
+                }
+                PtyEvent::Error(error) => {
+                    error!("pty read error: {error}");
+                    exited = true;
+                    break;
+                }
+            }
+        }
+        self.pty_pending = pending;
+
+        if received {
+            trace!(
+                bytes,
+                events,
+                parse_us = parse_started.elapsed().as_micros(),
+                pending,
+                "pty batch"
+            );
+            let responses = self.term.take_responses();
+            for response in responses {
+                self.write_pty(&response);
+            }
+            if let Some(text) = self.term.state_mut().take_clipboard() {
+                self.set_clipboard(text);
+            }
+            if self.term.state_mut().take_bell() {
+                debug!("bell");
+            }
+            if self.search.active {
+                self.refresh_search_throttled();
+            }
+
+            let title = self.term.state().title.clone();
+            if !title.is_empty() && title != self.title {
+                self.window.set_title(&format!("{title} — witty"));
+                self.title = title;
+            }
+        }
+
+        if exited {
+            info!("shell exited");
+            self.exit_requested = true;
+        }
+
+        received || pending || exited
+    }
+
+    #[cfg(unix)]
+    fn check_foreground(&mut self) {
+        let Some(shell) = self.shell_pgrp else {
+            return;
+        };
+        let Some(pty) = self.pty.as_ref() else {
+            return;
+        };
+        let Some(current) = pty.foreground_pgrp() else {
+            return;
+        };
+        let previous = self.foreground_pgrp.replace(current);
+        if let Some(previous) = previous
+            && previous != current
+        {
+            debug!(previous, current, shell, "foreground process group changed");
+        }
+        if previous.is_some_and(|previous| previous != current)
+            && current == shell
+            && self.term.state().alt_active
+        {
+            debug!("foreground job left the alternate screen active; restoring the main screen");
+            self.term.state_mut().leave_alt_after_foreground_exit();
+            self.window.request_redraw();
+        }
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(unix)]
+        self.check_foreground();
+        self.drain_pty();
+        // Under a flood, parse several batches before presenting a frame:
+        // each present waits for vsync, and intermediate screens are not
+        // useful when the child is far ahead.
+        let parse_until = Instant::now() + Duration::from_millis(16);
+        while self.pty_pending && Instant::now() < parse_until {
+            self.drain_pty();
+        }
+
+        if self.search_stale && !self.pty_pending && self.search.active {
+            self.refresh_search();
+        }
+
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            if self.exit_requested {
+                event_loop.exit();
+            }
+            return;
+        }
+        self.resize(size);
+
+        let build_started = Instant::now();
+        let frame = {
+            let bar_text = self.search.bar_text();
+            let opts = FrameOptions {
+                padding: [self.padding, self.padding],
+                cursor_visible: self.focused && self.blink_on,
+                selection: self.selection,
+                highlights: &self.search.matches,
+                preedit: self.preedit.as_deref(),
+                search: self.search.active.then_some(SearchBar {
+                    text: bar_text.as_str(),
+                }),
+            };
+            self.frame_builder.build(
+                &mut self.fonts,
+                self.term.state(),
+                size.width,
+                size.height,
+                &opts,
+            )
+        };
+        let build_time = build_started.elapsed();
+
+        let atlas_dirty = self.fonts.take_atlas_dirty();
+        let render_started = Instant::now();
+        let render_result = self
+            .renderer
+            .render(&frame, self.fonts.atlas(), atlas_dirty);
+        let render_time = render_started.elapsed();
+
+        self.perf_frames += 1;
+        self.perf_build += build_time;
+        self.perf_render += render_time;
+        if self.perf_frames >= 120 {
+            debug!(
+                frames = self.perf_frames,
+                quads = frame.quads.len(),
+                avg_build_us = self.perf_build.as_micros() / self.perf_frames as u128,
+                avg_render_us = self.perf_render.as_micros() / self.perf_frames as u128,
+                "frame stats"
+            );
+            self.perf_frames = 0;
+            self.perf_build = Duration::ZERO;
+            self.perf_render = Duration::ZERO;
+        }
+
+        if self.pty_pending {
+            self.window.request_redraw();
+        }
+
+        if let Err(error) = render_result {
+            warn!("{error:#}; switching to software rendering");
+            match CpuRenderer::new(self.window.clone()) {
+                Ok(mut cpu) => match cpu.render(&frame, self.fonts.atlas()) {
+                    Ok(()) => self.renderer = Renderer::Cpu(cpu),
+                    Err(error) => {
+                        error!("software rendering failed: {error}; keeping the GPU renderer")
+                    }
+                },
+                Err(error) => error!("failed to create the software renderer: {error}"),
+            }
+        }
+
+        self.update_ime_cursor();
+
+        if self.exit_requested {
+            event_loop.exit();
+        }
+    }
+
+    fn update_ime_cursor(&mut self) {
+        let Some((col, row)) = self.term.state().cursor_position() else {
+            return;
+        };
+        let metrics = self.fonts.metrics();
+        let area = (
+            (self.padding + col as f32 * metrics.width) as f64,
+            (self.padding + row as f32 * metrics.height) as f64,
+            metrics.width.max(1.0) as u32,
+            metrics.height.max(1.0) as u32,
+        );
+        // Avoid a compositor round trip on every frame; some compositors
+        // answer an unchanged cursor rectangle with an IME event, which
+        // would otherwise turn redraws into a busy loop.
+        if self.ime_area == Some(area) {
+            return;
+        }
+        self.ime_area = Some(area);
+        self.window.set_ime_cursor_area(
+            PhysicalPosition::new(area.0, area.1),
+            PhysicalSize::new(area.2, area.3),
+        );
+    }
+
+    fn write_pty(&mut self, bytes: &[u8]) {
+        if let Some(pty) = &mut self.pty
+            && let Err(error) = pty.write(bytes)
+        {
+            warn!("failed to write to pty: {error}");
+        }
+    }
+
+    fn set_clipboard(&mut self, text: String) {
+        if let Some(clipboard) = self.clipboard.as_mut()
+            && let Err(error) = clipboard.set_text(text)
+        {
+            warn!("failed to set clipboard: {error}");
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            warn!("paste requested but the clipboard is unavailable");
+            return;
+        };
+        let text = match clipboard.get_text() {
+            Ok(text) => text,
+            Err(error) => {
+                warn!("failed to read clipboard: {error}");
+                return;
+            }
+        };
+        debug!(chars = text.chars().count(), "clipboard text read");
+        self.paste_text(&text);
+    }
+
+    /// Send text to the child the same way a paste does, honouring bracketed
+    /// paste mode. Dropped file paths go through this path too.
+    fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bracketed = self.term.state().modes.bracketed_paste;
+        let mut data = Vec::with_capacity(normalized.len() + 12);
+        if bracketed {
+            data.extend_from_slice(b"\x1b[200~");
+        }
+        data.extend_from_slice(normalized.as_bytes());
+        if bracketed {
+            data.extend_from_slice(b"\x1b[201~");
+        }
+        self.term.state_mut().reset_scroll();
+        self.write_pty(&data);
+        self.window.request_redraw();
+    }
+
+    /// Insert dropped paths as shell-escaped arguments, followed by a space.
+    fn drop_paths(&mut self, paths: &[PathBuf]) {
+        let mut text = String::new();
+        for path in paths {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&shell_quote(&path.to_string_lossy()));
+        }
+        if text.is_empty() {
+            return;
+        }
+        text.push(' ');
+        self.paste_text(&text);
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        let text = selection_text(self.term.state(), selection);
+        if !text.is_empty() {
+            debug!(chars = text.chars().count(), "copying selection");
+            self.set_clipboard(text);
+        }
+    }
+
+    fn zoom(&mut self, delta: f32) {
+        let next = (self.config.font.size + delta).clamp(6.0, 72.0);
+        if (next - self.config.font.size).abs() < f32::EPSILON {
+            return;
+        }
+        self.config.font.size = next;
+        self.rebuild_fonts();
+    }
+
+    fn scroll_view(&mut self, lines: isize) {
+        let state = self.term.state_mut();
+        if lines > 0 {
+            state.scroll_up_view(lines as usize);
+        } else {
+            state.scroll_down_view((-lines) as usize);
+        }
+        self.window.request_redraw();
+    }
+
+    fn refresh_search(&mut self) {
+        self.last_search_refresh = Some(Instant::now());
+        self.search_stale = false;
+        self.search.update(self.term.state());
+        if !self.search.matches.is_empty() {
+            let term = self.term.state_mut();
+            self.search.scroll_to_current(term);
+        }
+    }
+
+    /// Refresh at most every 120 ms while output is flooding in; the trailing
+    /// update happens in `redraw` once the PTY queue drains.
+    fn refresh_search_throttled(&mut self) {
+        if self
+            .last_search_refresh
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(120))
+        {
+            self.search_stale = true;
+            return;
+        }
+        self.refresh_search();
+    }
+
+    fn handle_key(&mut self, event: KeyEvent) {
+        let modifiers = self.modifiers;
+        let ctrl = modifiers.control_key();
+        let shift = modifiers.shift_key();
+
+        if ctrl && shift {
+            debug!(
+                physical = ?event.physical_key,
+                logical = ?event.logical_key,
+                repeat = event.repeat,
+                "ctrl+shift key"
+            );
+        }
+
+        if self.search.active {
+            self.handle_search_key(&event, shift);
+            return;
+        }
+
+        // Match shortcuts against the physical key. On a Russian layout the
+        // logical key for Ctrl+Shift+C is `С`, so matching the produced
+        // character used to fall through and type it into the shell instead.
+        if let Some(shortcut) = shortcut(event.physical_key, modifiers) {
+            // Copy/paste/search must not fire on every auto-repeat tick;
+            // zooming intentionally repeats while the key is held.
+            if event.repeat && !matches!(shortcut, Shortcut::ZoomIn | Shortcut::ZoomOut) {
+                return;
+            }
+            match shortcut {
+                Shortcut::Copy => self.copy_selection(),
+                Shortcut::Paste => self.paste(),
+                Shortcut::Search => {
+                    self.search.begin();
+                    self.window.request_redraw();
+                }
+                Shortcut::ZoomIn => self.zoom(1.0),
+                Shortcut::ZoomOut => self.zoom(-1.0),
+                Shortcut::ZoomReset => {
+                    self.config.font.size = self.base_font_size;
+                    self.rebuild_fonts();
+                }
+            }
+            return;
+        }
+
+        if shift {
+            match event.logical_key {
+                Key::Named(NamedKey::PageUp) => {
+                    let rows = self.rows();
+                    self.scroll_view(rows as isize);
+                    return;
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    let rows = self.rows();
+                    self.scroll_view(-(rows as isize));
+                    return;
+                }
+                Key::Named(NamedKey::Insert) => {
+                    self.paste();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl && shift {
+            match event.logical_key {
+                Key::Named(NamedKey::Home) => {
+                    let history = self.term.state().history_len();
+                    self.term.state_mut().scroll_offset = history;
+                    self.window.request_redraw();
+                    return;
+                }
+                Key::Named(NamedKey::End) => {
+                    self.term.state_mut().reset_scroll();
+                    self.window.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let application_cursor = self.term.state().modes.application_cursor;
+        if let Some(bytes) = encode_key(&event, modifiers, application_cursor) {
+            self.term.state_mut().reset_scroll();
+            self.write_pty(&bytes);
+            self.window.request_redraw();
+        }
+    }
+
+    fn handle_search_key(&mut self, event: &KeyEvent, shift: bool) {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.search.close();
+                self.term.state_mut().reset_scroll();
+            }
+            Key::Named(NamedKey::Enter) => {
+                if shift {
+                    self.search.previous(self.term.state_mut());
+                } else {
+                    self.search.next(self.term.state_mut());
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => self.search.previous(self.term.state_mut()),
+            Key::Named(NamedKey::ArrowDown) => self.search.next(self.term.state_mut()),
+            Key::Named(NamedKey::Backspace) => {
+                self.search.query.pop();
+                self.refresh_search();
+            }
+            Key::Character(text) if !self.modifiers.control_key() && !self.modifiers.alt_key() => {
+                self.search.query.push_str(text);
+                self.refresh_search();
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn ime_commit(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.search.active {
+            self.search.query.push_str(&text);
+            self.refresh_search();
+        } else {
+            self.term.state_mut().reset_scroll();
+            self.write_pty(text.as_bytes());
+        }
+        self.window.request_redraw();
+    }
+
+    fn screen_cell(&self, position: PhysicalPosition<f64>) -> (usize, usize) {
+        let metrics = self.fonts.metrics();
+        let col = ((position.x as f32 - self.padding) / metrics.width).floor();
+        let row = ((position.y as f32 - self.padding) / metrics.height).floor();
+        let col = (col.max(0.0) as usize).min(self.cols().saturating_sub(1));
+        let row = (row.max(0.0) as usize).min(self.rows().saturating_sub(1));
+        (col, row)
+    }
+
+    fn history_cell(&self, position: PhysicalPosition<f64>) -> (usize, usize) {
+        let (col, row) = self.screen_cell(position);
+        (self.term.state().visible_start() + row, col)
+    }
+
+    fn cursor_moved(&mut self, position: PhysicalPosition<f64>) {
+        debug!(x = position.x, y = position.y, "cursor moved");
+        self.mouse_pos = position;
+
+        if self.selecting {
+            let cell = self.history_cell(position);
+            if let Some(selection) = self.selection.as_mut()
+                && selection.end != cell
+            {
+                selection.end = cell;
+                self.window.request_redraw();
+            }
+            return;
+        }
+
+        let mode = self.term.state().modes.mouse_mode;
+        let (report, button) = match mode {
+            MouseMode::Off | MouseMode::Click => (false, 0),
+            MouseMode::Drag => (self.mouse_down, 0),
+            // Motion reports use button code 3 ("no button"), not 0.
+            MouseMode::Motion => (true, 3),
+        };
+        if report && !self.modifiers.shift_key() {
+            self.report_mouse(button, true, true);
+        }
+    }
+
+    fn mouse_button(&mut self, element: ElementState, button: MouseButton) {
+        debug!(?element, ?button, "mouse button");
+        let pressed = element == ElementState::Pressed;
+        if button == MouseButton::Left {
+            self.mouse_down = pressed;
+        }
+
+        let mode = self.term.state().modes.mouse_mode;
+        let shift = self.modifiers.shift_key();
+        if mode != MouseMode::Off && !shift {
+            let code = match button {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+                _ => return,
+            };
+            self.report_mouse(code, pressed, false);
+            return;
+        }
+
+        match (button, pressed) {
+            (MouseButton::Left, true) => {
+                let cell = self.history_cell(self.mouse_pos);
+                self.selection = Some(Selection {
+                    start: cell,
+                    end: cell,
+                });
+                self.selecting = true;
+                self.window.request_redraw();
+            }
+            (MouseButton::Left, false) => {
+                if self.selecting {
+                    self.selecting = false;
+                    if let Some(selection) = self.selection {
+                        if selection.start == selection.end {
+                            self.selection = None;
+                        } else if self.config.copy_on_select {
+                            self.copy_selection();
+                        }
+                    }
+                    self.window.request_redraw();
+                }
+            }
+            (MouseButton::Middle, true) => self.paste(),
+            _ => {}
+        }
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta) {
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as i32,
+            MouseScrollDelta::PixelDelta(position) => {
+                (position.y / self.fonts.metrics().height.max(1.0) as f64).round() as i32
+            }
+        };
+        if lines == 0 {
+            return;
+        }
+
+        let mode = self.term.state().modes.mouse_mode;
+        if mode == MouseMode::Off || self.modifiers.shift_key() {
+            self.scroll_view(lines as isize);
+        } else {
+            let button = if lines > 0 { 64 } else { 65 };
+            for _ in 0..lines.abs().min(10) {
+                self.report_mouse(button, true, false);
+            }
+        }
+    }
+
+    fn report_mouse(&mut self, button: u8, pressed: bool, motion: bool) {
+        let (col, row) = self.screen_cell(self.mouse_pos);
+        let x = col as u32 + 1;
+        let y = row as u32 + 1;
+
+        let mut code = button;
+        if motion {
+            code |= 32;
+        }
+        if self.modifiers.shift_key() {
+            code |= 4;
+        }
+        if self.modifiers.alt_key() {
+            code |= 8;
+        }
+        if self.modifiers.control_key() {
+            code |= 16;
+        }
+
+        let encoding = self.term.state().modes.mouse_encoding;
+        let sequence = match encoding {
+            MouseEncoding::Sgr => {
+                let terminator = if pressed { 'M' } else { 'm' };
+                format!("\x1b[<{code};{x};{y}{terminator}").into_bytes()
+            }
+            MouseEncoding::X10 => {
+                if !pressed {
+                    code = 3;
+                }
+                vec![
+                    0x1b,
+                    b'[',
+                    b'M',
+                    32u8.saturating_add(code.min(95)),
+                    32u8.saturating_add(x.min(223) as u8),
+                    32u8.saturating_add(y.min(223) as u8),
+                ]
+            }
+        };
+        self.write_pty(&sequence);
+    }
+}
+
+fn build_fonts(config: &Config, scale: f32) -> Result<FontSet> {
+    FontSet::new(&FontConfig {
+        family: config.font.family.clone(),
+        size: config.font.size * scale,
+        line_height: config.font.line_height,
+        ligatures: config.font.ligatures,
+    })
+    .map_err(|error| anyhow!("failed to load fonts: {error}"))
+}
+
+fn compute_grid(size: PhysicalSize<u32>, fonts: &FontSet, padding: f32) -> (usize, usize) {
+    let metrics = fonts.metrics();
+    let width = (size.width as f32 - padding * 2.0).max(metrics.width.max(1.0));
+    let height = (size.height as f32 - padding * 2.0).max(metrics.height.max(1.0));
+    let cols = (width / metrics.width.max(1.0)).floor().max(1.0) as usize;
+    let rows = (height / metrics.height.max(1.0)).floor().max(1.0) as usize;
+    (cols, rows)
+}
+
+/// Quote a path for the shell only when it contains characters the shell
+/// would otherwise interpret. Non-ASCII characters are safe unquoted.
+fn shell_quote(text: &str) -> String {
+    let safe = text.chars().all(|c| {
+        c.is_alphanumeric()
+            || matches!(
+                c,
+                '/' | '.' | '_' | '-' | '@' | '%' | '+' | '=' | ':' | ',' | '^'
+            )
+    });
+    if !text.is_empty() && safe {
+        return text.to_owned();
+    }
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        if c == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn plain_paths_stay_unquoted() {
+        assert_eq!(shell_quote("/tmp/foo.txt"), "/tmp/foo.txt");
+        assert_eq!(shell_quote("/tmp/привет.txt"), "/tmp/привет.txt");
+    }
+
+    #[test]
+    fn spaces_and_shell_characters_are_escaped() {
+        assert_eq!(shell_quote("/tmp/two words.txt"), "'/tmp/two words.txt'");
+        assert_eq!(shell_quote("/tmp/it's"), "'/tmp/it'\\''s'");
+        assert_eq!(shell_quote("/tmp/a$b"), "'/tmp/a$b'");
+        assert_eq!(shell_quote("/tmp/a;b"), "'/tmp/a;b'");
+    }
+
+    #[test]
+    fn empty_is_quoted() {
+        assert_eq!(shell_quote(""), "''");
+    }
+}

@@ -1,0 +1,577 @@
+//! Turns terminal state into a flat list of textured quads.
+//!
+//! The output is renderer-agnostic: the Vulkan backend expands quads into
+//! triangles, while the software backend blends them directly into a pixel
+//! buffer.
+
+use witty_core::color::Palette;
+use witty_core::grid::Cell;
+use witty_core::term::{CursorStyle, TerminalState};
+use witty_font::{FontSet, RunCell, TextStyle};
+
+/// Search-match background.
+pub const HIGHLIGHT_BG: [u8; 3] = [0x5a, 0x4a, 0x00];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Quad {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Atlas coordinates `[u0, v0, u1, v1]`.
+    pub uv: [f32; 4],
+    /// Straight (non-premultiplied) RGBA in sRGB.
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub clear: [f32; 4],
+    pub quads: Vec<Quad>,
+}
+
+/// Selection in absolute history coordinates. Both ends are inclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
+impl Selection {
+    pub fn normalized(mut self) -> Self {
+        if self.end < self.start {
+            std::mem::swap(&mut self.start, &mut self.end);
+        }
+        self
+    }
+
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        let sel = self.normalized();
+        if row < sel.start.0 || row > sel.end.0 {
+            return false;
+        }
+        if sel.start.0 == sel.end.0 {
+            return col >= sel.start.1 && col <= sel.end.1;
+        }
+        if row == sel.start.0 {
+            col >= sel.start.1
+        } else if row == sel.end.0 {
+            col <= sel.end.1
+        } else {
+            true
+        }
+    }
+}
+
+/// A search result to highlight. `end` is exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct SearchBar<'a> {
+    /// Already formatted text, e.g. `/needle    3/17`.
+    pub text: &'a str,
+}
+
+pub struct FrameOptions<'a> {
+    pub padding: [f32; 2],
+    /// Cursor should be drawn (window focused and blink phase is on).
+    pub cursor_visible: bool,
+    pub selection: Option<Selection>,
+    pub highlights: &'a [Highlight],
+    pub preedit: Option<&'a str>,
+    pub search: Option<SearchBar<'a>>,
+}
+
+impl Default for FrameOptions<'_> {
+    fn default() -> Self {
+        Self {
+            padding: [0.0; 2],
+            cursor_visible: true,
+            selection: None,
+            highlights: &[],
+            preedit: None,
+            search: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FrameBuilder {
+    // Reused between rows and frames to avoid per-row allocations.
+    scratch_run: Vec<RunCell>,
+    scratch_columns: Vec<usize>,
+}
+
+impl FrameBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn build(
+        &mut self,
+        fonts: &mut FontSet,
+        term: &TerminalState,
+        width: u32,
+        height: u32,
+        opts: &FrameOptions<'_>,
+    ) -> Frame {
+        // Rasterizing a glyph can overflow the atlas, which invalidates the
+        // UVs of every quad emitted earlier in this frame. Retry once against
+        // the freshly cleared atlas. If the frame still does not fit, render
+        // what fits instead of clearing the atlas mid-frame again.
+        let resets = fonts.atlas().reset_count();
+        let frame = self.build_once(fonts, term, width, height, opts);
+        if fonts.atlas().reset_count() == resets {
+            return frame;
+        }
+
+        let resets = fonts.atlas().reset_count();
+        let frame = self.build_once(fonts, term, width, height, opts);
+        if fonts.atlas().reset_count() == resets {
+            return frame;
+        }
+
+        fonts.set_skip_missing_glyphs(true);
+        let frame = self.build_once(fonts, term, width, height, opts);
+        fonts.set_skip_missing_glyphs(false);
+        frame
+    }
+
+    fn build_once(
+        &mut self,
+        fonts: &mut FontSet,
+        term: &TerminalState,
+        width: u32,
+        height: u32,
+        opts: &FrameOptions<'_>,
+    ) -> Frame {
+        let metrics = fonts.metrics();
+        let grid = term.active_grid();
+        let palette = &term.palette;
+        let white_uv = fonts.atlas().white_uv();
+
+        let mut frame = Frame {
+            width,
+            height,
+            clear: rgba(palette.background),
+            quads: Vec::with_capacity(grid.cols * grid.rows),
+        };
+
+        let visible_start = term.visible_start();
+        let cursor = term.cursor_position();
+        let cursor_style = term.modes.cursor_style;
+        let cursor_on = opts.cursor_visible
+            && term.modes.cursor_visible
+            && term.scroll_offset == 0
+            && cursor.is_some();
+
+        let mut row_scratch: Vec<Cell> = Vec::new();
+        for y in 0..grid.rows {
+            let row_ref = term.visible_row(y);
+            let row = row_ref.to_cells(&mut row_scratch);
+            let history_row = visible_start + y;
+            let hl_start = opts.highlights.partition_point(|h| h.row < history_row);
+            let hl_len = opts.highlights[hl_start..]
+                .iter()
+                .take_while(|h| h.row == history_row)
+                .count();
+            let row_hl = &opts.highlights[hl_start..hl_start + hl_len];
+            let cursor_block_row = cursor_on
+                && cursor_style == CursorStyle::Block
+                && cursor.is_some_and(|(_, cy)| cy == y);
+            let selection_here = opts.selection.is_some_and(|sel| {
+                let sel = sel.normalized();
+                history_row >= sel.start.0 && history_row <= sel.end.0
+            });
+            let needs_backgrounds =
+                !row.is_empty() || selection_here || !row_hl.is_empty() || cursor_block_row;
+
+            // Backgrounds, merged into horizontal runs.
+            let mut x = 0;
+            while needs_backgrounds && x < grid.cols {
+                let cell = row.get(x).copied().unwrap_or_default();
+                if cell.continuation {
+                    x += 1;
+                    continue;
+                }
+                let block =
+                    cursor_on && cursor_style == CursorStyle::Block && cursor == Some((x, y));
+                let bg = cell_bg(&cell, palette, history_row, x, opts, block, row_hl);
+                let start = x;
+                x += if cell.wide { 2 } else { 1 };
+                while x < grid.cols {
+                    let next = row.get(x).copied().unwrap_or_default();
+                    if next.continuation {
+                        x += 1;
+                        continue;
+                    }
+                    let next_block =
+                        cursor_on && cursor_style == CursorStyle::Block && cursor == Some((x, y));
+                    let next_bg = cell_bg(&next, palette, history_row, x, opts, next_block, row_hl);
+                    if next_bg != bg {
+                        break;
+                    }
+                    x += if next.wide { 2 } else { 1 };
+                }
+                if bg != palette.background {
+                    push_solid(
+                        &mut frame,
+                        opts.padding[0] + start as f32 * metrics.width,
+                        opts.padding[1] + y as f32 * metrics.height,
+                        (x - start) as f32 * metrics.width,
+                        metrics.height,
+                        white_uv,
+                        rgba(bg),
+                    );
+                }
+            }
+
+            if row.is_empty() {
+                continue;
+            }
+
+            // Glyphs, grouped into runs of the same style for shaping.
+            let mut x = 0;
+            while x < grid.cols {
+                let cell = row.get(x).copied().unwrap_or_default();
+                if cell.continuation {
+                    x += 1;
+                    continue;
+                }
+                let style = TextStyle {
+                    bold: cell.attrs.bold,
+                    italic: cell.attrs.italic,
+                };
+                let start_col = x;
+                self.scratch_run.clear();
+                self.scratch_columns.clear();
+                while x < grid.cols {
+                    let current = row.get(x).copied().unwrap_or_default();
+                    if current.continuation {
+                        x += 1;
+                        continue;
+                    }
+                    let current_style = TextStyle {
+                        bold: current.attrs.bold,
+                        italic: current.attrs.italic,
+                    };
+                    if current_style != style {
+                        break;
+                    }
+                    self.scratch_run.push(RunCell {
+                        ch: current.ch,
+                        combining: current.combining,
+                        width: if current.wide { 2 } else { 1 },
+                    });
+                    self.scratch_columns.push(x);
+                    x += if current.wide { 2 } else { 1 };
+                }
+
+                let shaped = fonts.shape(&self.scratch_run, style);
+                for glyph in shaped.iter() {
+                    let col = self
+                        .scratch_columns
+                        .get(glyph.column)
+                        .copied()
+                        .unwrap_or(start_col);
+                    let cell = row.get(col).copied().unwrap_or_default();
+                    if cell.attrs.hidden || cell.ch == ' ' {
+                        continue;
+                    }
+                    let block =
+                        cursor_on && cursor_style == CursorStyle::Block && cursor == Some((col, y));
+                    let color = cell_fg(&cell, palette, col, block, row_hl);
+                    let glyph_color = if glyph.glyph.is_color {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        rgba(color)
+                    };
+                    let gx = opts.padding[0]
+                        + col as f32 * metrics.width
+                        + glyph.glyph.left
+                        + glyph.x_offset;
+                    let gy = opts.padding[1] + y as f32 * metrics.height + metrics.baseline
+                        - glyph.glyph.top;
+                    push_quad(
+                        &mut frame,
+                        gx,
+                        gy,
+                        glyph.glyph.width,
+                        glyph.glyph.height,
+                        glyph.glyph.uv,
+                        glyph_color,
+                    );
+                }
+
+                // Decorations are drawn per cell so wide characters work.
+                for &col in &self.scratch_columns {
+                    let cell = row.get(col).copied().unwrap_or_default();
+                    let block =
+                        cursor_on && cursor_style == CursorStyle::Block && cursor == Some((col, y));
+                    let color = cell_fg(&cell, palette, col, block, row_hl);
+                    let cell_x = opts.padding[0] + col as f32 * metrics.width;
+                    let cell_y = opts.padding[1] + y as f32 * metrics.height;
+                    let cell_width = metrics.width * if cell.wide { 2.0 } else { 1.0 };
+                    if cell.attrs.underline {
+                        push_solid(
+                            &mut frame,
+                            cell_x,
+                            cell_y + metrics.baseline + metrics.underline_offset,
+                            cell_width,
+                            metrics.underline_thickness,
+                            white_uv,
+                            rgba(color),
+                        );
+                        if cell.attrs.double_underline {
+                            push_solid(
+                                &mut frame,
+                                cell_x,
+                                cell_y
+                                    + metrics.baseline
+                                    + metrics.underline_offset
+                                    + metrics.underline_thickness * 2.0,
+                                cell_width,
+                                metrics.underline_thickness,
+                                white_uv,
+                                rgba(color),
+                            );
+                        }
+                    }
+                    if cell.attrs.strikethrough {
+                        push_solid(
+                            &mut frame,
+                            cell_x,
+                            cell_y + metrics.baseline + metrics.strikeout_offset,
+                            cell_width,
+                            metrics.underline_thickness,
+                            white_uv,
+                            rgba(color),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Cursor shapes other than a block are drawn on top of the text.
+        if cursor_on && let Some((cx, cy)) = cursor {
+            let cell_x = opts.padding[0] + cx as f32 * metrics.width;
+            let cell_y = opts.padding[1] + cy as f32 * metrics.height;
+            match cursor_style {
+                CursorStyle::Block => {}
+                CursorStyle::Beam => push_solid(
+                    &mut frame,
+                    cell_x,
+                    cell_y,
+                    2.0,
+                    metrics.height,
+                    white_uv,
+                    rgba(palette.cursor),
+                ),
+                CursorStyle::Underline => push_solid(
+                    &mut frame,
+                    cell_x,
+                    cell_y + metrics.height - 2.0,
+                    metrics.width,
+                    2.0,
+                    white_uv,
+                    rgba(palette.cursor),
+                ),
+            }
+        }
+
+        // Inline IME preedit at the cursor position.
+        if let (Some(preedit), Some((cx, cy))) = (opts.preedit, cursor)
+            && !preedit.is_empty()
+            && term.scroll_offset == 0
+        {
+            let cell_x = opts.padding[0] + cx as f32 * metrics.width;
+            let cell_y = opts.padding[1] + cy as f32 * metrics.height;
+            let count = preedit.chars().count().max(1) as f32;
+            push_solid(
+                &mut frame,
+                cell_x,
+                cell_y,
+                count * metrics.width,
+                metrics.height,
+                white_uv,
+                rgba(palette.selection),
+            );
+            let style = TextStyle::default();
+            for (i, ch) in preedit.chars().enumerate() {
+                if let Some(glyph) = fonts.glyph(ch, style) {
+                    push_quad(
+                        &mut frame,
+                        cell_x + i as f32 * metrics.width + glyph.left,
+                        cell_y + metrics.baseline - glyph.top,
+                        glyph.width,
+                        glyph.height,
+                        glyph.uv,
+                        rgba(palette.foreground),
+                    );
+                }
+            }
+            push_solid(
+                &mut frame,
+                cell_x,
+                cell_y + metrics.baseline + metrics.underline_offset,
+                count * metrics.width,
+                metrics.underline_thickness,
+                white_uv,
+                rgba(palette.foreground),
+            );
+        }
+
+        // Search bar at the bottom of the window.
+        if let Some(ref bar) = opts.search {
+            let bar_height = metrics.height;
+            let bar_y = (height as f32 - bar_height - opts.padding[1]).max(0.0);
+            push_solid(
+                &mut frame,
+                opts.padding[0],
+                bar_y,
+                (width as f32 - opts.padding[0] * 2.0).max(0.0),
+                bar_height,
+                white_uv,
+                rgba(palette.selection),
+            );
+            let mut x = opts.padding[0] + 4.0;
+            let style = TextStyle::default();
+            for ch in bar.text.chars() {
+                if x + metrics.width > width as f32 - opts.padding[0] {
+                    break;
+                }
+                if let Some(glyph) = fonts.glyph(ch, style) {
+                    push_quad(
+                        &mut frame,
+                        x + glyph.left,
+                        bar_y + metrics.baseline - glyph.top,
+                        glyph.width,
+                        glyph.height,
+                        glyph.uv,
+                        rgba(palette.foreground),
+                    );
+                }
+                x += metrics.width;
+            }
+        }
+
+        frame
+    }
+}
+
+/// `row_hl` contains only the highlights for the current row.
+fn highlighted_in(row_hl: &[Highlight], col: usize) -> bool {
+    row_hl.iter().any(|h| col >= h.start && col < h.end)
+}
+
+fn cell_bg(
+    cell: &Cell,
+    palette: &Palette,
+    history_row: usize,
+    col: usize,
+    opts: &FrameOptions<'_>,
+    cursor_block: bool,
+    row_hl: &[Highlight],
+) -> [u8; 3] {
+    if cursor_block {
+        return palette.cursor;
+    }
+    if let Some(sel) = opts.selection
+        && sel.contains(history_row, col)
+    {
+        return palette.selection;
+    }
+    if highlighted_in(row_hl, col) {
+        return HIGHLIGHT_BG;
+    }
+    if cell.attrs.reverse {
+        palette.resolve_fg(cell.fg)
+    } else {
+        palette.resolve_bg(cell.bg)
+    }
+}
+
+fn cell_fg(
+    cell: &Cell,
+    palette: &Palette,
+    col: usize,
+    cursor_block: bool,
+    row_hl: &[Highlight],
+) -> [u8; 3] {
+    if cursor_block {
+        return palette.background;
+    }
+    let mut fg = if cell.attrs.reverse {
+        palette.resolve_bg(cell.bg)
+    } else {
+        palette.resolve_fg(cell.fg)
+    };
+    if cell.attrs.dim {
+        fg = [
+            (fg[0] as f32 * 0.66) as u8,
+            (fg[1] as f32 * 0.66) as u8,
+            (fg[2] as f32 * 0.66) as u8,
+        ];
+    }
+    if highlighted_in(row_hl, col) {
+        return palette.background;
+    }
+    fg
+}
+
+fn push_solid(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    uv: [f32; 2],
+    color: [f32; 4],
+) {
+    push_quad(
+        frame,
+        x,
+        y,
+        width,
+        height,
+        [uv[0], uv[1], uv[0], uv[1]],
+        color,
+    );
+}
+
+fn push_quad(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    uv: [f32; 4],
+    color: [f32; 4],
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    frame.quads.push(Quad {
+        x,
+        y,
+        width,
+        height,
+        uv,
+        color,
+    });
+}
+
+pub fn rgba(rgb: [u8; 3]) -> [f32; 4] {
+    [
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+        1.0,
+    ]
+}
