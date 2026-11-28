@@ -101,6 +101,11 @@ pub struct TerminalState {
     pub bell: bool,
     pub dirty: bool,
     pub clipboard: Option<String>,
+    /// Counts the times the client placed the cursor explicitly (CUP/HVP and
+    /// VPA), as opposed to the cursor advancing on its own while text is
+    /// printed. A trail waits for such a placement to settle before it
+    /// starts, but keeps following the cursor in between.
+    pub cursor_positioned: u64,
     charsets: [Charset; 4],
     active_charset: usize,
     last_printed: Option<char>,
@@ -125,6 +130,7 @@ impl TerminalState {
             bell: false,
             dirty: true,
             clipboard: None,
+            cursor_positioned: 0,
             charsets: [Charset::Ascii; 4],
             active_charset: 0,
             last_printed: None,
@@ -735,6 +741,7 @@ impl TerminalState {
             'H' | 'f' => {
                 let row = values.first().copied().unwrap_or(1).max(1) as usize - 1;
                 let col = values.get(1).copied().unwrap_or(1).max(1) as usize - 1;
+                self.cursor_positioned += 1;
                 self.grid_mut().move_to(col, row);
             }
             'J' => {
@@ -809,6 +816,7 @@ impl TerminalState {
             'd' => {
                 let row = values.first().copied().unwrap_or(1).max(1) as usize - 1;
                 let x = self.grid().cursor.x;
+                self.cursor_positioned += 1;
                 self.grid_mut().move_to(x, row);
             }
             'e' => {

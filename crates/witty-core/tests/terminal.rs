@@ -35,6 +35,19 @@ fn handles_carriage_return_and_linefeed() {
 }
 
 #[test]
+fn only_explicit_placements_count_as_positioning() {
+    let mut term = Terminal::new(20, 5, 100);
+    // Printing and newlines move the cursor on their own.
+    term.advance(b"hello\r\nworld");
+    assert_eq!(term.state().cursor_positioned, 0);
+    // CUP and VPA are the client placing it.
+    term.advance(b"\x1b[3;4H");
+    assert_eq!(term.state().cursor_positioned, 1);
+    term.advance(b"\x1b[2d");
+    assert_eq!(term.state().cursor_positioned, 2);
+}
+
+#[test]
 fn applies_sgr_attributes_and_colors() {
     let mut term = Terminal::new(20, 2, 100);
     term.advance(b"\x1b[1;31mred\x1b[0m plain");

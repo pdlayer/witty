@@ -320,6 +320,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
             wake = Some(state.next_animation_frame);
         }
+        // A trail waits for the cursor to settle after an explicit placement;
+        // wake up when that wait is over instead of delaying the trail until
+        // the next keypress.
+        if state.trail_target_due {
+            let due = state.cursor_settled_at + Duration::from_millis(state.config.cursor_trail);
+            if now >= due {
+                state.window.request_redraw();
+            } else {
+                wake = Some(wake.map_or(due, |at: Instant| at.min(due)));
+            }
+        }
         if state.config.cursor_blink && state.focused {
             if now >= state.next_blink {
                 state.blink_on = !state.blink_on;
@@ -488,8 +499,15 @@ struct State {
     trail_target: [[f32; 2]; 4],
     /// Whether the corners are far enough from the cursor to be drawn.
     trail_rendering: bool,
-    /// When the cursor last moved; the dwell gate for starting a trail.
+    /// When the client last placed the cursor; the dwell gate for starting
+    /// a trail.
     cursor_settled_at: Instant,
+    /// The value of the terminal's placement counter last seen, so a new
+    /// placement restarts the dwell gate.
+    last_positioned: u64,
+    /// Whether the target still has to follow the cursor once the dwell gate
+    /// opens.
+    trail_target_due: bool,
     /// When the trail was last advanced.
     trail_updated_at: Instant,
     /// Where the cursor was when the last frame was built.
@@ -605,6 +623,8 @@ impl State {
             trail_target: [[0.0; 2]; 4],
             trail_rendering: false,
             cursor_settled_at: Instant::now(),
+            last_positioned: 0,
+            trail_target_due: false,
             trail_updated_at: Instant::now(),
             last_cursor: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
@@ -638,6 +658,7 @@ impl State {
             self.trail_target = [[0.0; 2]; 4];
             self.trail_rendering = false;
             self.last_cursor = None;
+            self.trail_target_due = false;
             if let Some(pty) = &mut self.pty
                 && let Err(error) = pty.resize(cols as u16, rows as u16)
             {
@@ -814,8 +835,9 @@ impl State {
     ///
     /// The trail is the cursor's own shape, stretched from where the cursor
     /// was to where it is now and eased into place corner by corner. Its
-    /// target only follows a cursor that rested in one place, so the constant
-    /// cursor hopping of a TUI repaint never smears.
+    /// target follows the cursor as text is typed or printed, but a trail
+    /// only starts from a cursor the client placed explicitly and then left
+    /// alone, so the constant cursor hopping of a TUI repaint never smears.
     fn update_cursor_trail(&mut self) {
         let now = Instant::now();
         let state = self.term.state();
@@ -827,8 +849,10 @@ impl State {
         let Some(current) = current else {
             self.trail_rendering = false;
             self.last_cursor = None;
+            self.trail_target_due = false;
             return;
         };
+        let positioned = state.cursor_positioned;
 
         let target = self.cursor_corners(current.0, current.1);
         if self.config.cursor_trail == 0 {
@@ -836,49 +860,66 @@ impl State {
             self.trail_target = target;
             self.trail_rendering = false;
             self.last_cursor = Some(current);
+            self.trail_target_due = false;
             self.cursor_settled_at = now;
             return;
         }
 
-        // A trail only follows a cursor that rested in one place, so the
-        // constant cursor hopping of a TUI repaint never smears. The first
-        // sight of the cursor has nothing to animate from.
         let first = self.last_cursor.is_none();
-        let mut rested_move = false;
-        if self.last_cursor != Some(current) {
-            let rested = now.saturating_duration_since(self.cursor_settled_at);
+        self.last_cursor = Some(current);
+        if first {
+            // Nothing to animate from on the first sight of the cursor.
+            self.trail_corners = target;
+            self.trail_target = target;
+            self.trail_rendering = false;
+            self.trail_target_due = false;
             self.cursor_settled_at = now;
-            self.last_cursor = Some(current);
-            rested_move = !first && rested >= Duration::from_millis(self.config.cursor_trail);
+            return;
+        }
+
+        // An explicit placement closes the gate: a trail starts only once the
+        // cursor has stayed there for `cursor_trail` ms. Ordinary printing
+        // moves the cursor without placing it, so the target keeps following
+        // those moves instead of being left at an intermediate cell.
+        if positioned != self.last_positioned {
+            self.last_positioned = positioned;
+            self.cursor_settled_at = now;
+            self.trail_target_due = true;
+        }
+        let rested = now.saturating_duration_since(self.cursor_settled_at)
+            >= Duration::from_millis(self.config.cursor_trail);
+
+        let mut target_updated = false;
+        if rested {
+            target_updated = target != self.trail_target;
+            self.trail_target = target;
+            self.trail_target_due = false;
         }
 
         if !self.trail_rendering {
-            // With no trail on screen the corners rest exactly on the cursor.
-            // Otherwise a cursor that hopped several cells would start its
-            // next trail from wherever it last rested, flying across the
-            // cells it had already left.
-            let threshold = self.config.cursor_trail_start_threshold as f32;
-            // The right edge and top edge of the cursor, as in kitty.
-            let dx = (self.trail_corners[0][0] - target[0][0]).abs().round();
-            let dy = (self.trail_corners[0][1] - target[0][1]).abs().round();
-            if rested_move && (dx > threshold || dy > threshold) {
-                // Start at full stretch: this frame shows the whole distance
-                // and the corners begin closing on the next one.
-                self.trail_target = target;
-                self.trail_rendering = true;
-                self.trail_updated_at = now;
-                return;
+            // With no trail on screen the corners rest on the target, so a
+            // new trail always starts from where the cursor really is.
+            if rested && target_updated {
+                let threshold = self.config.cursor_trail_start_threshold as f32;
+                // The right edge and top edge of the cursor, as in kitty.
+                let dx = (self.trail_corners[0][0] - target[0][0]).abs().round();
+                let dy = (self.trail_corners[0][1] - target[0][1]).abs().round();
+                if dx > threshold || dy > threshold {
+                    // Start at full stretch: this frame shows the whole
+                    // distance and the corners close on the next one.
+                    self.trail_rendering = true;
+                    self.trail_updated_at = now;
+                    return;
+                }
             }
-            self.trail_corners = target;
-            self.trail_target = target;
-            self.trail_updated_at = now;
+            if rested {
+                self.trail_corners = target;
+                self.trail_updated_at = now;
+            }
             return;
         }
 
-        // A running trail keeps following small moves, exactly as in kitty.
-        if rested_move {
-            self.trail_target = target;
-        }
+        // A running trail keeps following the cursor as it moves.
         let dt = now
             .saturating_duration_since(self.trail_updated_at)
             .as_secs_f32();
@@ -897,8 +938,7 @@ impl State {
             // A finished trail must not leave its corners behind while the
             // cursor has already moved on, or the next trail would start
             // from there.
-            self.trail_corners = target;
-            self.trail_target = target;
+            self.trail_corners = self.trail_target;
         }
     }
 
