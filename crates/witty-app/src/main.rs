@@ -327,7 +327,7 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         // Animations are paced here instead of asking for another redraw from
         // inside `redraw`, which the compositor would serve as fast as it can.
-        let animating = state.pty_pending || !state.settling.is_empty() || state.trail_rendering;
+        let animating = state.pty_pending || !state.settling.is_empty() || state.trail.rendering;
         let mut wake = None;
         if animating {
             if now >= state.next_animation_frame {
@@ -361,8 +361,8 @@ impl ApplicationHandler<UserEvent> for App {
         // A trail waits for the cursor to settle after an explicit placement;
         // wake up when that wait is over instead of delaying the trail until
         // the next keypress.
-        if state.trail_target_due {
-            let due = state.cursor_settled_at + Duration::from_millis(state.config.cursor_trail);
+        if state.trail.target_due {
+            let due = state.trail.settled_at + Duration::from_millis(state.config.cursor_trail);
             if now >= due {
                 state.window.request_redraw();
             } else {
@@ -544,26 +544,8 @@ struct State {
     settling: Vec<Settling>,
     /// The echo of the key that was sent last.
     pending_echo: Option<PendingEcho>,
-    /// The trail's four corners in cell units, in kitty's order:
-    /// top-right, bottom-right, bottom-left, top-left.
-    trail_corners: [[f32; 2]; 4],
-    /// The corners the trail is easing toward.
-    trail_target: [[f32; 2]; 4],
-    /// Whether the corners are far enough from the cursor to be drawn.
-    trail_rendering: bool,
-    /// When the client last placed the cursor; the dwell gate for starting
-    /// a trail.
-    cursor_settled_at: Instant,
-    /// The value of the terminal's placement counter last seen, so a new
-    /// placement restarts the dwell gate.
-    last_positioned: u64,
-    /// Whether the target still has to follow the cursor once the dwell gate
-    /// opens.
-    trail_target_due: bool,
-    /// When the trail was last advanced.
-    trail_updated_at: Instant,
-    /// Where the cursor was when the last frame was built.
-    last_cursor: Option<(usize, usize)>,
+    /// The cursor trail, advanced once per frame.
+    trail: TrailState,
 }
 
 impl State {
@@ -677,14 +659,7 @@ impl State {
             blink_on: true,
             settling: Vec::new(),
             pending_echo: None,
-            trail_corners: [[0.0; 2]; 4],
-            trail_target: [[0.0; 2]; 4],
-            trail_rendering: false,
-            cursor_settled_at: Instant::now(),
-            last_positioned: 0,
-            trail_target_due: false,
-            trail_updated_at: Instant::now(),
-            last_cursor: None,
+            trail: TrailState::new(Instant::now()),
             next_blink: Instant::now() + BLINK_INTERVAL,
             next_animation_frame: Instant::now(),
             sync_started_at: None,
@@ -714,11 +689,7 @@ impl State {
         let (cols, rows) = compute_grid(size, &self.fonts, self.padding);
         if cols != self.cols() || rows != self.rows() {
             self.term.resize(cols, rows);
-            self.trail_corners = [[0.0; 2]; 4];
-            self.trail_target = [[0.0; 2]; 4];
-            self.trail_rendering = false;
-            self.last_cursor = None;
-            self.trail_target_due = false;
+            self.trail.reset();
             if let Some(pty) = &mut self.pty
                 && let Err(error) = pty.resize(cols as u16, rows as u16)
             {
@@ -891,115 +862,26 @@ impl State {
         }
     }
 
-    /// Follow the cursor with a trail, kitty style.
-    ///
-    /// The trail is the cursor's own shape, stretched from where the cursor
-    /// was to where it is now and eased into place corner by corner. Its
-    /// target follows the cursor as text is typed or printed, but a trail
-    /// only starts from a cursor the client placed explicitly and then left
-    /// alone, so the constant cursor hopping of a TUI repaint never smears.
+    /// Advance the cursor trail by one frame.
     fn update_cursor_trail(&mut self) {
         let now = Instant::now();
         let state = self.term.state();
-        let current = state
+        let cursor = state
             .modes
             .cursor_visible
             .then(|| state.cursor_position())
             .flatten();
-        let Some(current) = current else {
-            self.trail_rendering = false;
-            self.last_cursor = None;
-            self.trail_target_due = false;
-            return;
-        };
+        let target = cursor
+            .map(|(col, row)| self.cursor_corners(col, row))
+            .unwrap_or([[0.0; 2]; 4]);
         let positioned = state.cursor_positioned;
-
-        let target = self.cursor_corners(current.0, current.1);
-        if self.config.cursor_trail == 0 {
-            self.trail_corners = target;
-            self.trail_target = target;
-            self.trail_rendering = false;
-            self.last_cursor = Some(current);
-            self.trail_target_due = false;
-            self.cursor_settled_at = now;
-            return;
-        }
-
-        let first = self.last_cursor.is_none();
-        self.last_cursor = Some(current);
-        if first {
-            // Nothing to animate from on the first sight of the cursor.
-            self.trail_corners = target;
-            self.trail_target = target;
-            self.trail_rendering = false;
-            self.trail_target_due = false;
-            self.cursor_settled_at = now;
-            return;
-        }
-
-        // An explicit placement closes the gate: a trail starts only once the
-        // cursor has stayed there for `cursor_trail` ms. Ordinary printing
-        // moves the cursor without placing it, so the target keeps following
-        // those moves instead of being left at an intermediate cell.
-        if positioned != self.last_positioned {
-            self.last_positioned = positioned;
-            self.cursor_settled_at = now;
-            self.trail_target_due = true;
-        }
-        let rested = now.saturating_duration_since(self.cursor_settled_at)
-            >= Duration::from_millis(self.config.cursor_trail);
-
-        let mut target_updated = false;
-        if rested {
-            target_updated = target != self.trail_target;
-            self.trail_target = target;
-            self.trail_target_due = false;
-        }
-
-        if !self.trail_rendering {
-            // With no trail on screen the corners rest on the target, so a
-            // new trail always starts from where the cursor really is.
-            if rested && target_updated {
-                let threshold = self.config.cursor_trail_start_threshold as f32;
-                // The right edge and top edge of the cursor, as in kitty.
-                let dx = (self.trail_corners[0][0] - target[0][0]).abs().round();
-                let dy = (self.trail_corners[0][1] - target[0][1]).abs().round();
-                if dx > threshold || dy > threshold {
-                    // Start at full stretch: this frame shows the whole
-                    // distance and the corners close on the next one.
-                    self.trail_rendering = true;
-                    self.trail_updated_at = now;
-                    return;
-                }
-            }
-            if rested {
-                self.trail_corners = target;
-                self.trail_updated_at = now;
-            }
-            return;
-        }
-
-        // A running trail keeps following the cursor as it moves.
-        let dt = now
-            .saturating_duration_since(self.trail_updated_at)
-            .as_secs_f32();
-        self.trail_updated_at = now;
-        let [fast, slow] = self.config.cursor_trail_decay;
-        ease_trail(&mut self.trail_corners, &self.trail_target, dt, fast, slow);
-        // Half a cell away is close enough: the cursor covers the rest.
-        self.trail_rendering =
-            self.trail_corners
-                .iter()
-                .zip(self.trail_target)
-                .any(|(corner, target)| {
-                    (corner[0] - target[0]).abs() >= 0.5 || (corner[1] - target[1]).abs() >= 0.5
-                });
-        if !self.trail_rendering {
-            // A finished trail must not leave its corners behind while the
-            // cursor has already moved on, or the next trail would start
-            // from there.
-            self.trail_corners = self.trail_target;
-        }
+        let settings = TrailSettings {
+            dwell: Duration::from_millis(self.config.cursor_trail),
+            threshold: self.config.cursor_trail_start_threshold,
+            decay: self.config.cursor_trail_decay,
+        };
+        self.trail
+            .update(now, cursor, target, positioned, &settings);
     }
 
     /// The cursor shape as four corners in cell units, in kitty's order:
@@ -1122,8 +1004,8 @@ impl State {
                     text: bar_text.as_str(),
                 }),
                 settling: &self.settling,
-                cursor_trail: self.trail_rendering.then_some(CursorTrail {
-                    corners: self.trail_corners,
+                cursor_trail: self.trail.rendering.then_some(CursorTrail {
+                    corners: self.trail.corners,
                 }),
             };
             self.frame_builder.build(
@@ -1900,6 +1782,174 @@ fn word_cell(line: RowRef<'_>, x: usize, cols: usize) -> bool {
 /// motion is an exponential ease-out. The decay time of each corner depends
 /// on how much it leads the movement: the leading edge races ahead and the
 /// trailing edge catches up, which is what stretches the shape into a trail.
+/// The cursor trail's state, advanced once per frame.
+///
+/// The trail is the cursor's own shape, stretched from where the cursor was
+/// to where it is now and eased into place corner by corner. A trail starts
+/// only after the client has left the cursor alone for `dwell`, so the
+/// constant cursor hopping of a TUI repaint never smears. While that dwell
+/// gate is closed the origin follows the cursor: otherwise it would stay at
+/// the position where the client last stopped, and the next trail would fly
+/// in from there instead of following the cursor.
+struct TrailSettings {
+    /// How long the client must leave the cursor alone before a trail starts.
+    dwell: Duration,
+    /// The smallest jump, in cells, that trails.
+    threshold: usize,
+    /// The fastest and slowest catch-up times.
+    decay: [f32; 2],
+}
+
+struct TrailState {
+    /// The four corners in cell units, in kitty's order: top-right,
+    /// bottom-right, bottom-left, top-left.
+    corners: [[f32; 2]; 4],
+    /// Where the corners are easing toward.
+    target: [[f32; 2]; 4],
+    /// Whether the corners are far enough from the target to be drawn.
+    rendering: bool,
+    /// Where the cursor was when the last frame was built.
+    last_cursor: Option<(usize, usize)>,
+    /// The value of the terminal's placement counter last seen, so a new
+    /// placement restarts the dwell gate.
+    last_positioned: u64,
+    /// When the client last placed the cursor; the dwell gate for starting
+    /// a trail.
+    settled_at: Instant,
+    /// When the trail was last advanced.
+    updated_at: Instant,
+    /// Whether the target still has to follow the cursor once the dwell gate
+    /// opens.
+    target_due: bool,
+    /// Whether the dwell gate was open on the previous frame.
+    rested: bool,
+}
+
+impl TrailState {
+    fn new(now: Instant) -> Self {
+        Self {
+            corners: [[0.0; 2]; 4],
+            target: [[0.0; 2]; 4],
+            rendering: false,
+            last_cursor: None,
+            last_positioned: 0,
+            settled_at: now,
+            updated_at: now,
+            target_due: false,
+            rested: true,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(Instant::now());
+    }
+
+    fn snap(&mut self, target: [[f32; 2]; 4], now: Instant) {
+        self.corners = target;
+        self.target = target;
+        self.rendering = false;
+        self.target_due = false;
+        self.settled_at = now;
+        self.updated_at = now;
+    }
+
+    /// Advance one frame. `target` is the cursor's quad in cell units.
+    fn update(
+        &mut self,
+        now: Instant,
+        cursor: Option<(usize, usize)>,
+        target: [[f32; 2]; 4],
+        positioned: u64,
+        settings: &TrailSettings,
+    ) {
+        let Some(cursor) = cursor else {
+            self.rendering = false;
+            self.last_cursor = None;
+            self.target_due = false;
+            return;
+        };
+
+        let first = self.last_cursor.is_none();
+        self.last_cursor = Some(cursor);
+        if first {
+            // Nothing to animate from on the first sight of the cursor, but
+            // remember where the client put it so the next frame does not
+            // mistake that placement for a new one.
+            self.last_positioned = positioned;
+            self.snap(target, now);
+            return;
+        }
+
+        if positioned != self.last_positioned {
+            self.last_positioned = positioned;
+            self.settled_at = now;
+            self.target_due = true;
+        }
+        let rested = now.saturating_duration_since(self.settled_at) >= settings.dwell;
+
+        if !self.rendering {
+            if !rested {
+                // The client is placing the cursor explicitly. The first
+                // placement after a rest keeps the old position as the
+                // origin, so a real jump still trails; the rest of a burst
+                // follows the cursor, so a later trail cannot start from a
+                // position the cursor left long ago.
+                self.corners = if self.rested { self.target } else { target };
+                self.target = target;
+                self.rested = rested;
+                self.updated_at = now;
+                return;
+            }
+            self.target = target;
+            let dx = (self.corners[0][0] - target[0][0]).abs().round();
+            let dy = (self.corners[0][1] - target[0][1]).abs().round();
+            if dx > settings.threshold as f32 || dy > settings.threshold as f32 {
+                // Start at full stretch: this frame shows the whole distance
+                // and the corners close on the next one.
+                self.rendering = true;
+                self.rested = rested;
+                self.updated_at = now;
+                return;
+            }
+            self.corners = target;
+            self.rested = rested;
+            self.updated_at = now;
+            return;
+        }
+
+        // A running trail keeps following the cursor while it is free to
+        // move. Once the client starts placing it again, the target stays
+        // where it was and the trail finishes its course.
+        if rested {
+            self.target = target;
+        }
+        let dt = now.saturating_duration_since(self.updated_at).as_secs_f32();
+        self.updated_at = now;
+        ease_trail(
+            &mut self.corners,
+            &self.target,
+            dt,
+            settings.decay[0],
+            settings.decay[1],
+        );
+        // Half a cell away is close enough: the cursor covers the rest.
+        self.rendering = self
+            .corners
+            .iter()
+            .zip(self.target)
+            .any(|(corner, target)| {
+                (corner[0] - target[0]).abs() >= 0.5 || (corner[1] - target[1]).abs() >= 0.5
+            });
+        if !self.rendering {
+            // A finished trail must not leave its corners behind while the
+            // cursor has already moved on, or the next trail would start
+            // from there.
+            self.corners = self.target;
+        }
+        self.rested = rested;
+    }
+}
+
 fn ease_trail(corners: &mut [[f32; 2]; 4], target: &[[f32; 2]; 4], dt: f32, fast: f32, slow: f32) {
     let center = [
         (target[0][0] + target[2][0]) * 0.5,
@@ -1987,10 +2037,10 @@ mod tests {
     #[cfg(unix)]
     use super::track_alt_owner;
     use super::{
-        PendingEcho, ease_trail, echoed_glyphs, line_selection, shell_quote, typed_char,
-        word_selection,
+        PendingEcho, TrailSettings, TrailState, ease_trail, echoed_glyphs, line_selection,
+        shell_quote, typed_char, word_selection,
     };
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use winit::keyboard::ModifiersState;
     use witty_core::term::Terminal;
 
@@ -2171,6 +2221,79 @@ mod tests {
             [left, top + 1.0],
             [left, top],
         ]
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    const SETTINGS: TrailSettings = TrailSettings {
+        dwell: Duration::from_millis(150),
+        threshold: 2,
+        decay: [0.1, 0.4],
+    };
+
+    #[test]
+    fn a_jump_after_a_rest_trails_from_the_old_position() {
+        let start = Instant::now();
+        let mut trail = TrailState::new(start);
+        let old = rect(10.0, 5.0);
+        let new = rect(40.0, 5.0);
+        trail.update(start, Some((10, 5)), old, 1, &SETTINGS);
+        trail.update(start + ms(200), Some((10, 5)), old, 1, &SETTINGS);
+
+        // The client places the cursor at the new position.
+        trail.update(start + ms(210), Some((40, 5)), new, 2, &SETTINGS);
+        // The gate opens once the cursor has rested, and the trail starts
+        // from where the cursor was, not from where it landed.
+        trail.update(start + ms(400), Some((40, 5)), new, 2, &SETTINGS);
+        assert!(trail.rendering);
+        assert_eq!(trail.corners, old);
+        assert_eq!(trail.target, new);
+    }
+
+    #[test]
+    fn a_cursor_that_keeps_jumping_does_not_trail_across_the_screen() {
+        // A TUI repaints by placing the cursor somewhere else every frame.
+        // The dwell gate only opens once the repaints stop, and by then the
+        // trail must start where the cursor is, not sweep in from the first
+        // position of the burst.
+        let start = Instant::now();
+        let mut trail = TrailState::new(start);
+        let positions = [(10, 5), (60, 20), (12, 30), (70, 2), (20, 18)];
+        let mut now = start;
+        for (i, &(col, row)) in positions.iter().enumerate() {
+            let target = rect(col as f32, row as f32);
+            trail.update(now, Some((col, row)), target, i as u64 + 1, &SETTINGS);
+            now += ms(16);
+        }
+
+        let (col, row) = positions[positions.len() - 1];
+        let target = rect(col as f32, row as f32);
+        trail.update(
+            now + ms(200),
+            Some((col, row)),
+            target,
+            positions.len() as u64,
+            &SETTINGS,
+        );
+        assert!(!trail.rendering);
+        assert_eq!(trail.corners, target);
+    }
+
+    #[test]
+    fn typing_does_not_start_a_trail() {
+        // Printing moves the cursor without a placement, so the gate stays
+        // open; a one-cell move is below the threshold and stays crisp.
+        let start = Instant::now();
+        let mut trail = TrailState::new(start);
+        let mut now = start;
+        for col in 0..10 {
+            let target = rect(col as f32, 0.0);
+            trail.update(now, Some((col, 0)), target, 1, &SETTINGS);
+            now += ms(16);
+        }
+        assert!(!trail.rendering);
     }
 
     #[test]
