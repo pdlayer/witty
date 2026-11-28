@@ -6,6 +6,19 @@ A fast, native, GPU-based terminal emulator for Linux.
 > supported backends. macOS is not supported and has no planned support.
 > Windows is planned for later.
 
+## Contents
+
+- [Features](#features)
+- [Building](#building)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Key bindings](#key-bindings)
+- [Architecture](#architecture)
+- [Performance](#performance)
+- [Testing](#testing)
+- [Roadmap](#roadmap)
+- [License](#license)
+
 ## Features
 
 - Vulkan renderer with a glyph atlas and batched quad rendering
@@ -229,6 +242,7 @@ cargo run --release -p witty-core --example parse_bench -- /path/to/text
 ## Roadmap
 
 - Kitty graphics protocol
+- Sixel graphics
 - Windows support
 - Input-latency and sustained-frame-time measurements at high refresh rates
 
