@@ -226,7 +226,6 @@ cargo run --release -p witty-core --example parse_bench -- /path/to/text
 
 ## Roadmap
 
-- Tabs and splits (v1.1)
 - Kitty graphics protocol
 - Windows support
 - Input-latency and sustained-frame-time measurements at high refresh rates
