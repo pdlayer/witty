@@ -581,6 +581,9 @@ impl State {
 
         let mut term = Terminal::new(cols, rows, config.scrollback);
         term.state_mut().palette = config.palette();
+        let metrics = fonts.metrics();
+        term.state_mut()
+            .set_cell_size(metrics.width.round() as u32, metrics.height.round() as u32);
 
         let (program, args) = command.unwrap_or_else(|| (config.shell_program(), Vec::new()));
         // Bring the renderer up before the shell starts producing output, so a
@@ -686,6 +689,14 @@ impl State {
         }
         self.last_size = size;
         self.renderer.notify_resized();
+
+        // Sixel and kitty images are laid out in cells, so the terminal needs
+        // the current cell size in pixels.
+        let metrics = self.fonts.metrics();
+        self.term.state_mut().set_cell_size(
+            metrics.width.round().max(1.0) as u32,
+            metrics.height.round().max(1.0) as u32,
+        );
 
         let (cols, rows) = compute_grid(size, &self.fonts, self.padding);
         if cols != self.cols() || rows != self.rows() {

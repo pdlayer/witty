@@ -11,5 +11,6 @@ vte.workspace = true
 portable-pty.workspace = true
 unicode-width.workspace = true
 unicode-normalization = "0.1"
+png = "0.18"
 thiserror.workspace = true
 rustix.workspace = true

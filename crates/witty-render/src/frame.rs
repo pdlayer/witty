@@ -4,10 +4,12 @@
 //! triangles, while the software backend blends them directly into a pixel
 //! buffer.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use witty_core::color::Palette;
 use witty_core::grid::Cell;
+use witty_core::image::Screen;
 use witty_core::term::{CursorStyle, TerminalState};
 use witty_font::{CellMetrics, FontSet, RunCell, TextStyle};
 
@@ -160,6 +162,9 @@ pub struct FrameBuilder {
     // Reused between rows and frames to avoid per-row allocations.
     scratch_run: Vec<RunCell>,
     scratch_columns: Vec<usize>,
+    /// Atlas coordinates of each image, keyed by image id, with the atlas
+    /// reset count they belong to.
+    image_uvs: HashMap<u64, (u64, [f32; 4])>,
 }
 
 impl FrameBuilder {
@@ -217,6 +222,8 @@ impl FrameBuilder {
             quads: Vec::with_capacity(grid.cols * grid.rows),
             trail: None,
         };
+        // Images with a negative z-index sit under the text.
+        self.push_images(&mut frame, fonts, term, opts, true);
 
         let visible_start = term.visible_start();
         let cursor = term.cursor_position();
@@ -424,6 +431,9 @@ impl FrameBuilder {
             }
         }
 
+        // Everything else is drawn over the text, under the cursor.
+        self.push_images(&mut frame, fonts, term, opts, false);
+
         let cursor_color = rgba(palette.cursor);
         let cursor_shape = CursorShape {
             metrics: &metrics,
@@ -539,6 +549,122 @@ impl FrameBuilder {
 /// `row_hl` contains only the highlights for the current row.
 fn highlighted_in(row_hl: &[Highlight], col: usize) -> bool {
     row_hl.iter().any(|h| col >= h.start && col < h.end)
+}
+
+impl FrameBuilder {
+    /// Emit the quads of every visible image. `under_text` selects the images
+    /// with a negative z-index, which are drawn below the glyphs.
+    fn push_images(
+        &mut self,
+        frame: &mut Frame,
+        fonts: &mut FontSet,
+        term: &TerminalState,
+        opts: &FrameOptions<'_>,
+        under_text: bool,
+    ) {
+        if term.graphics.placements.is_empty() {
+            return;
+        }
+        let metrics = fonts.metrics();
+        let grid = term.active_grid();
+        let screen = if term.alt_active {
+            Screen::Alt
+        } else {
+            Screen::Main
+        };
+        let first_row = term.visible_start();
+        let resets = fonts.atlas().reset_count();
+        for placement in &term.graphics.placements {
+            if (placement.z < 0) != under_text
+                || !placement.is_visible(screen, first_row, grid.rows, grid.cols)
+            {
+                continue;
+            }
+            let Some(image) = term.graphics.image(placement.image) else {
+                continue;
+            };
+            let uv = match self.image_uvs.get(&placement.image) {
+                Some((cached, uv)) if *cached == resets => *uv,
+                _ => {
+                    let Some(uv) =
+                        fonts
+                            .atlas_mut()
+                            .insert_rgba(image.width, image.height, &image.pixels)
+                    else {
+                        // The atlas is fragmented or nearly full. Reset it and
+                        // let `build` retry with the image placed first, but
+                        // only when a fresh atlas could actually hold it.
+                        if image.width + 2 <= fonts.atlas().size
+                            && image.height + 2 <= fonts.atlas().size
+                        {
+                            fonts.atlas_mut().clear();
+                            self.image_uvs.clear();
+                        }
+                        continue;
+                    };
+                    if self.image_uvs.len() > 64 {
+                        self.image_uvs.retain(|_, (cached, _)| *cached == resets);
+                    }
+                    self.image_uvs.insert(placement.image, (resets, uv));
+                    uv
+                }
+            };
+
+            let [src_x, src_y, src_w, src_h] = placement.source;
+            let (src_w, src_h) = if src_w == 0 || src_h == 0 {
+                (image.width, image.height)
+            } else {
+                (src_w.min(image.width), src_h.min(image.height))
+            };
+            let src_x = src_x.min(image.width.saturating_sub(1));
+            let src_y = src_y.min(image.height.saturating_sub(1));
+            let width = src_w.min(image.width - src_x).max(1) as f32;
+            let height = src_h.min(image.height - src_y).max(1) as f32;
+            let image_width = image.width as f32;
+            let image_height = image.height as f32;
+            let u0 = uv[0] + src_x as f32 / image_width * (uv[2] - uv[0]);
+            let v0 = uv[1] + src_y as f32 / image_height * (uv[3] - uv[1]);
+            let u1 = uv[0] + (src_x as f32 + width) / image_width * (uv[2] - uv[0]);
+            let v1 = uv[1] + (src_y as f32 + height) / image_height * (uv[3] - uv[1]);
+
+            let box_width = placement.cols.max(1) as f32 * metrics.width;
+            let box_height = placement.rows.max(1) as f32 * metrics.height;
+            // Sixel keeps its pixel size; kitty fits the cell box and keeps
+            // the aspect ratio.
+            let (draw_width, draw_height, offset_x, offset_y) = if placement.exact {
+                (width, height, 0.0, 0.0)
+            } else {
+                let scale = (box_width / width).min(box_height / height);
+                let draw_width = width * scale;
+                let draw_height = height * scale;
+                (
+                    draw_width,
+                    draw_height,
+                    (box_width - draw_width) / 2.0,
+                    (box_height - draw_height) / 2.0,
+                )
+            };
+            let x = opts.padding[0]
+                + placement.col as f32 * metrics.width
+                + placement.x_offset as f32
+                + offset_x;
+            // Signed: an image that starts above the viewport is clipped, not
+            // pushed down to the top row.
+            let y = opts.padding[1]
+                + (placement.row as f32 - first_row as f32) * metrics.height
+                + placement.y_offset as f32
+                + offset_y;
+            push_quad(
+                frame,
+                x,
+                y,
+                draw_width,
+                draw_height,
+                [u0, v0, u1, v1],
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+    }
 }
 
 fn cell_bg(

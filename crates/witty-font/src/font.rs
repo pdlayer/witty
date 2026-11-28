@@ -376,6 +376,11 @@ impl FontSet {
         &self.atlas
     }
 
+    /// The atlas for callers that add their own pixels, such as images.
+    pub fn atlas_mut(&mut self) -> &mut Atlas {
+        &mut self.atlas
+    }
+
     /// Skip glyphs that do not fit in the atlas instead of resetting it.
     ///
     /// This is a last-resort mode for frames that cannot fit even in a fresh

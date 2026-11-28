@@ -634,3 +634,82 @@ fn default_insert_on_an_empty_row_keeps_it_lazy() {
 
     assert_eq!(term.state().active_grid().row(0).len(), 0);
 }
+
+#[test]
+fn decodes_a_sixel_image_at_the_cursor() {
+    let mut term = Terminal::new(20, 10, 100);
+    term.state_mut().set_cell_size(10, 20);
+    // Red 30x40 image, two lines below the prompt.
+    term.advance(b"hi\r\n\x1bPq\"1;1;30;40#0;2;100;0;0!30~\x1b\\");
+
+    let graphics = &term.state().graphics;
+    assert_eq!(graphics.image_count(), 1);
+    assert_eq!(graphics.placement_count(), 1);
+    let placement = &graphics.placements[0];
+    assert_eq!((placement.col, placement.row), (0, 1));
+    assert_eq!((placement.cols, placement.rows), (3, 2));
+    assert!(placement.exact);
+    let image = graphics.image(placement.image).unwrap();
+    assert_eq!((image.width, image.height), (30, 40));
+    // The cursor ends up at the start of the line below the image.
+    let cursor = term.state().active_grid().cursor;
+    assert_eq!((cursor.x, cursor.y), (0, 3));
+}
+
+#[test]
+fn a_sixel_image_that_does_not_fit_scrolls_the_screen() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.state_mut().set_cell_size(10, 10);
+    term.advance(b"\x1b[4;1H"); // last row
+    term.advance(b"\x1bPq\"1;1;10;30#0;2;0;100;0~\x1b\\");
+
+    let placement = &term.state().graphics.placements[0];
+    // The content scrolled up so the whole image is on screen, with the
+    // cursor on the line below it.
+    let history = term.state().history_len();
+    assert_eq!(placement.row, history);
+    assert_eq!(term.state().active_grid().cursor.y, 3);
+}
+
+#[test]
+fn transmits_a_kitty_image_over_apc() {
+    let mut term = Terminal::new(20, 10, 100);
+    term.state_mut().set_cell_size(10, 20);
+    let mut payload = String::from("\x1b_Ga=T,f=32,s=1,v=1,i=9,c=2,r=1;");
+    payload.push_str("AAAAAA==");
+    payload.push_str("\x1b\\");
+    term.advance(payload.as_bytes());
+
+    let graphics = &term.state().graphics;
+    assert_eq!(graphics.image_count(), 1);
+    assert_eq!(graphics.placement_count(), 1);
+    assert_eq!(graphics.placements[0].image, 9);
+    let response = String::from_utf8(term.take_responses().concat()).unwrap();
+    assert!(response.contains("i=9"), "{response:?}");
+    assert!(response.contains("OK"), "{response:?}");
+}
+
+#[test]
+fn an_apc_split_across_reads_is_reassembled() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.advance(b"a\x1b_Ga=t,f=32,s=1,v=1,i=1,m=1;AAAA");
+    term.advance(b"\x1b\\\x1b_Gm=0;AA==\x1b\\b");
+    // The APC must not leak into the text.
+    assert_eq!(text(&term, 0), "ab");
+    assert_eq!(term.state().graphics.image_count(), 1);
+}
+
+#[test]
+fn an_unknown_dcs_does_not_print_its_payload() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.advance(b"a\x1bP+qpayload\x1b\\b");
+    assert_eq!(text(&term, 0), "ab");
+}
+
+#[test]
+fn a_malformed_apc_does_not_swallow_the_next_sequence() {
+    let mut term = Terminal::new(10, 4, 100);
+    // The APC never gets its terminator; the CSI that follows must still work.
+    term.advance(b"a\x1b_Gi=1\x1b[1;3Hb");
+    assert_eq!(text(&term, 0), "a b");
+}

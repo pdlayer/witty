@@ -31,6 +31,8 @@ A fast, native, GPU-based terminal emulator for Linux.
   the cells they replace, so general-purpose fonts stay grid-aligned
 - IME support through winit, including a preedit overlay
 - Mouse reporting (X10 and SGR), bracketed paste, alternate-screen modes
+- Images from Sixel and the Kitty graphics protocol (PNG, RGB and RGBA
+  payloads, chunked uploads), scrolled and clipped with the text
 - Synchronized output (`CSI ? 2026`), so full-screen apps never show a
   half-drawn frame
 - The wheel scrolls pagers and editors on the alternate screen (`CSI ? 1007`)
@@ -240,8 +242,6 @@ cargo run --release -p witty-core --example parse_bench -- /path/to/text
 
 ## Roadmap
 
-- Kitty graphics protocol
-- Sixel graphics
 - Input-latency and sustained-frame-time measurements at high refresh rates
 
 ## License

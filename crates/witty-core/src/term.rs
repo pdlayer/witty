@@ -7,6 +7,21 @@ use vte::{Params, Perform};
 
 use crate::color::{Color, Palette, parse_color};
 use crate::grid::{BLANK, Cell, Grid, GridRow, Pen, RowRef};
+use crate::image::{Graphics, Placement, Screen};
+use crate::kitty;
+use crate::sixel;
+
+/// The device control string currently being collected.
+enum DcsState {
+    None,
+    /// A Sixel payload, up to `MAX_DCS_BYTES`.
+    Sixel(Vec<u8>),
+    /// A DCS this terminal does not implement.
+    Ignore,
+}
+
+/// Largest Sixel payload accepted, so a runaway client cannot exhaust memory.
+const MAX_DCS_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseMode {
@@ -119,6 +134,12 @@ pub struct TerminalState {
     last_printed: Option<char>,
     /// Printable ASCII waiting to be written in one batch.
     pending: String,
+    /// Images placed by Sixel or the Kitty graphics protocol.
+    pub graphics: Graphics,
+    /// The font's cell size in pixels, needed to lay images out on the grid.
+    cell_size: [u32; 2],
+    /// The DCS string being collected, if any.
+    dcs: DcsState,
 }
 
 impl TerminalState {
@@ -143,6 +164,9 @@ impl TerminalState {
             active_charset: 0,
             last_printed: None,
             pending: String::new(),
+            graphics: Graphics::default(),
+            cell_size: [8, 16],
+            dcs: DcsState::None,
         }
     }
 
@@ -247,6 +271,133 @@ impl TerminalState {
         }
     }
 
+    /// Tell the terminal how large a cell is, so Sixel images can be sized in
+    /// cells and the cursor can move past them.
+    pub fn set_cell_size(&mut self, width: u32, height: u32) {
+        self.cell_size = [width.max(1), height.max(1)];
+    }
+
+    pub fn cell_size(&self) -> [u32; 2] {
+        self.cell_size
+    }
+
+    /// The cursor's row as an absolute history row.
+    fn absolute_row(&self) -> usize {
+        let row = self.active_grid().cursor.y;
+        if self.alt_active {
+            row
+        } else {
+            self.history_len() + row
+        }
+    }
+
+    fn screen(&self) -> Screen {
+        if self.alt_active {
+            Screen::Alt
+        } else {
+            Screen::Main
+        }
+    }
+
+    /// Handle a Kitty graphics APC payload.
+    fn handle_apc(&mut self, payload: &[u8]) {
+        self.flush_pending();
+        let cursor = self.active_grid().cursor;
+        let screen = self.screen();
+        let absolute_row = self.absolute_row();
+        let cell = (self.cell_size[0], self.cell_size[1]);
+        let grid = (self.active_grid().cols, self.active_grid().rows);
+        let mut ctx = kitty::Context {
+            graphics: &mut self.graphics,
+            responses: &mut self.responses,
+            screen,
+            cursor: (cursor.x, cursor.y),
+            absolute_row,
+            cell,
+            grid,
+        };
+        let outcome = kitty::handle(payload, &mut ctx);
+        if let Some(outcome) = outcome
+            && outcome.move_cursor
+        {
+            // The image starts on the cursor's row, so only the rows below it
+            // have to be cleared.
+            self.make_room(outcome.rows);
+            self.advance_cursor(outcome.cols, outcome.rows.saturating_sub(1), false);
+        }
+        self.dirty = true;
+    }
+
+    /// Decode and place a Sixel image at the cursor.
+    fn place_sixel(&mut self, payload: &[u8]) {
+        let Some(image) = sixel::decode(payload, &self.palette) else {
+            return;
+        };
+        let [cell_width, cell_height] = self.cell_size;
+        let cols = (image.width as usize).div_ceil(cell_width as usize);
+        let rows = (image.height as usize).div_ceil(cell_height as usize);
+        let id = self.graphics.new_id();
+        self.graphics.insert_image(id, image);
+        // Make room first: the image stays anchored to the cursor's line, so
+        // scrolling moves both up together.
+        self.make_room(rows);
+        let cursor = self.active_grid().cursor;
+        let placement = Placement {
+            image: id,
+            placement: 0,
+            screen: self.screen(),
+            row: self.absolute_row(),
+            col: cursor.x,
+            cols,
+            rows,
+            x_offset: 0,
+            y_offset: 0,
+            z: 0,
+            source: [0, 0, 0, 0],
+            exact: true,
+        };
+        self.graphics.add_placement(placement);
+        // Sixel leaves the cursor at the start of the line below the image.
+        self.advance_cursor(0, rows, true);
+        self.dirty = true;
+    }
+
+    /// Scroll the main screen up so `rows` more rows fit below the cursor.
+    ///
+    /// The cursor keeps its line: scrolling moves the content up, so the
+    /// cursor row moves up with it. Returns how many rows were scrolled.
+    fn make_room(&mut self, rows: usize) -> usize {
+        if self.alt_active || self.scroll_offset != 0 {
+            return 0;
+        }
+        let grid = self.active_grid();
+        let need = (grid.cursor.y + rows).saturating_sub(grid.rows);
+        if need == 0 || rows > grid.rows {
+            return 0;
+        }
+        let pen = self.pen;
+        let removed = self.grid_mut().scroll_up(need, pen);
+        self.push_scrollback(removed);
+        let grid = self.grid_mut();
+        grid.cursor.y = grid.cursor.y.saturating_sub(need);
+        need
+    }
+
+    /// Move the cursor down `rows` and right `cols`, scrolling at the bottom.
+    fn advance_cursor(&mut self, cols: usize, rows: usize, reset_col: bool) {
+        if reset_col {
+            self.grid_mut().cursor.x = 0;
+        }
+        for _ in 0..rows {
+            let pen = self.pen;
+            let removed = self.grid_mut().linefeed(pen);
+            self.push_scrollback(removed);
+        }
+        let grid = self.grid_mut();
+        grid.cursor.x = (grid.cursor.x + cols).min(grid.cols.saturating_sub(1));
+        grid.wrap_pending = false;
+    }
+
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.clipboard.take()
     }
@@ -276,6 +427,7 @@ impl TerminalState {
 
     fn push_history_row(&mut self, row: GridRow) {
         let old = if self.scrollback.len() >= self.scrollback_limit {
+            self.graphics.trim_history();
             self.scrollback.pop_front()
         } else {
             None
@@ -319,6 +471,8 @@ impl TerminalState {
                 self.main.saved_cursor = self.main.cursor;
             }
             self.alt.reset();
+            // The alternate screen starts empty, so its images go with it.
+            self.graphics.retain_placements(|p| p.screen != Screen::Alt);
             self.alt_active = true;
             self.scroll_offset = 0;
             self.dirty = true;
@@ -328,6 +482,7 @@ impl TerminalState {
     fn exit_alt(&mut self, restore_cursor: bool) {
         if self.alt_active {
             self.alt_active = false;
+            self.graphics.retain_placements(|p| p.screen != Screen::Alt);
             if restore_cursor {
                 self.main.cursor = self.main.saved_cursor;
             }
@@ -347,6 +502,7 @@ impl TerminalState {
             return;
         }
         self.alt_active = false;
+        self.graphics.retain_placements(|p| p.screen != Screen::Alt);
         self.scroll_offset = 0;
         self.modes.mouse_mode = MouseMode::Off;
         self.modes.mouse_encoding = MouseEncoding::X10;
@@ -372,6 +528,7 @@ impl TerminalState {
         self.pending.clear();
         self.title.clear();
         self.responses.clear();
+        self.graphics.clear();
         self.bell = false;
         self.dirty = true;
     }
@@ -1132,25 +1289,152 @@ impl Perform for TerminalState {
         self.handle_osc(params);
         self.dirty = true;
     }
+
+    fn hook(&mut self, _params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.flush_pending();
+        // Some encoders write `DCS 0;1;0 q` with a space intermediate.
+        let sixel = intermediates.is_empty() || intermediates == b" ";
+        self.dcs = if !ignore && sixel && action == 'q' {
+            DcsState::Sixel(Vec::new())
+        } else {
+            DcsState::Ignore
+        };
+    }
+
+    fn put(&mut self, byte: u8) {
+        if let DcsState::Sixel(buffer) = &mut self.dcs
+            && buffer.len() < MAX_DCS_BYTES
+        {
+            buffer.push(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        if let DcsState::Sixel(buffer) = std::mem::replace(&mut self.dcs, DcsState::None) {
+            self.place_sixel(&buffer);
+        }
+    }
 }
 
 /// The terminal parser plus its state.
 pub struct Terminal {
     parser: vte::Parser,
     state: TerminalState,
+    /// APC strings are not part of `vte`, so they are peeled off here.
+    apc: ApcScanner,
 }
+
+/// Splits APC strings (`ESC _ ... ESC \`) out of the byte stream. Everything
+/// else goes to the VT parser untouched.
+#[derive(Default)]
+struct ApcScanner {
+    /// Payload collected so far.
+    buffer: Vec<u8>,
+    in_apc: bool,
+    /// A trailing ESC that may be the start of the terminator in the next
+    /// chunk.
+    tail: Vec<u8>,
+}
+
+/// Largest APC payload accepted.
+const MAX_APC_BYTES: usize = 16 * 1024 * 1024;
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize, scrollback_limit: usize) -> Self {
         Self {
             parser: vte::Parser::new(),
             state: TerminalState::new(cols, rows, scrollback_limit),
+            apc: ApcScanner::default(),
         }
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.state, bytes);
+        let joined;
+        let bytes: &[u8] = if self.apc.tail.is_empty() {
+            bytes
+        } else {
+            let mut tail = std::mem::take(&mut self.apc.tail);
+            tail.extend_from_slice(bytes);
+            joined = tail;
+            &joined
+        };
+
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if !self.apc.in_apc {
+                if bytes[i] != 0x1b {
+                    i += 1;
+                    continue;
+                }
+                match bytes.get(i + 1) {
+                    Some(b'_') => {
+                        if start < i {
+                            self.parser.advance(&mut self.state, &bytes[start..i]);
+                        }
+                        self.apc.in_apc = true;
+                        self.apc.buffer.clear();
+                        i += 2;
+                        start = i;
+                    }
+                    Some(_) => i += 2,
+                    None => {
+                        // The escape continues in the next chunk.
+                        if start < i {
+                            self.parser.advance(&mut self.state, &bytes[start..i]);
+                        }
+                        self.apc.tail.push(0x1b);
+                        start = bytes.len();
+                        i = bytes.len();
+                    }
+                }
+                continue;
+            }
+
+            if bytes[i] == 0x1b {
+                match bytes.get(i + 1) {
+                    Some(b'\\') => {
+                        self.finish_apc();
+                        i += 2;
+                    }
+                    Some(b'_') => {
+                        // A new APC starts without terminating the previous
+                        // one. Close it and reprocess the escape.
+                        self.finish_apc();
+                    }
+                    Some(_) => {
+                        // A malformed string still ends at the next escape,
+                        // which is then parsed as a normal sequence.
+                        self.finish_apc();
+                    }
+                    None => {
+                        self.apc.tail.push(0x1b);
+                        start = bytes.len();
+                        i = bytes.len();
+                        continue;
+                    }
+                }
+                start = i;
+                continue;
+            }
+            if self.apc.buffer.len() < MAX_APC_BYTES {
+                self.apc.buffer.push(bytes[i]);
+            }
+            i += 1;
+            if i == bytes.len() {
+                start = bytes.len();
+            }
+        }
+        if start < bytes.len() {
+            self.parser.advance(&mut self.state, &bytes[start..]);
+        }
         self.state.flush_pending();
+    }
+
+    fn finish_apc(&mut self) {
+        let payload = std::mem::take(&mut self.apc.buffer);
+        self.apc.in_apc = false;
+        self.state.handle_apc(&payload);
     }
 
     pub fn state(&self) -> &TerminalState {

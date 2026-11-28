@@ -181,3 +181,36 @@ fn blend(pixels: &mut [u32], index: usize, color: [f32; 4]) {
     let b = color[2].clamp(0.0, 1.0) * a + db * (1.0 - a);
     pixels[index] = pack([r, g, b, 1.0]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Quad;
+    use witty_font::Atlas;
+
+    /// Images are drawn as ordinary textured quads, so the software renderer
+    /// must sample them out of the atlas like glyphs.
+    #[test]
+    fn an_image_quad_samples_its_colours_from_the_atlas() {
+        let mut atlas = Atlas::new();
+        // Two pixels side by side: opaque red, then fully transparent.
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 0];
+        let uv = atlas.insert_rgba(2, 1, &rgba).expect("fits");
+        let quad = Quad {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 10.0,
+            uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+        };
+
+        let mut pixels = vec![pack([0.0, 0.0, 1.0, 1.0]); 20 * 10];
+        draw_quad(&mut pixels, 20, 20, 10, &quad, &atlas);
+
+        // Left half is the red pixel over the blue background.
+        assert_eq!(pixels[5], pack([1.0, 0.0, 0.0, 1.0]));
+        // Right half is transparent, so the background shows through.
+        assert_eq!(pixels[15], pack([0.0, 0.0, 1.0, 1.0]));
+    }
+}
