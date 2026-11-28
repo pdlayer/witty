@@ -839,3 +839,72 @@ fn writing_over_a_kitty_image_keeps_it() {
     term.advance(b"\x1b[1;1Hxx");
     assert_eq!(term.state().graphics.placement_count(), 1);
 }
+
+#[test]
+fn osc8_links_the_text_it_covers() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.advance(b"\x1b]8;;https://example.com/\x1b\\ab\x1b]8;;\x1b\\cd");
+
+    let row = term.state().active_grid().row(0);
+    let id = row[0].link;
+    assert_ne!(id, 0);
+    assert_eq!(row[1].link, id);
+    assert_eq!(term.state().hyperlink(id), Some("https://example.com/"));
+    assert_eq!(row[2].link, 0);
+    assert_eq!(row[3].link, 0);
+}
+
+#[test]
+fn osc8_reuses_the_id_of_a_repeated_target() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.advance(b"\x1b]8;;https://a\x1b\\x\x1b]8;;\x1b\\y\x1b]8;;https://a\x1b\\z");
+
+    let row = term.state().active_grid().row(0);
+    assert_ne!(row[0].link, 0);
+    assert_eq!(row[0].link, row[2].link);
+    assert_eq!(row[1].link, 0);
+}
+
+#[test]
+fn osc8_keeps_semicolons_in_the_target() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.advance(b"\x1b]8;;https://example.com/a;b\x1b\\x");
+
+    let row = term.state().active_grid().row(0);
+    assert_eq!(
+        term.state().hyperlink(row[0].link),
+        Some("https://example.com/a;b")
+    );
+}
+
+#[test]
+fn a_link_survives_its_row_entering_the_scrollback() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]8;;https://example.com/\x1b\\x\x1b]8;;\x1b\\\r\n\r\n\r\n");
+
+    let row = term.state().history_row(0).expect("row 0 is in history");
+    let id = row.get(0).link;
+    assert_ne!(id, 0);
+    assert_eq!(term.state().hyperlink(id), Some("https://example.com/"));
+}
+
+#[test]
+fn erasing_does_not_keep_the_link_and_a_hard_reset_drops_the_table() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"\x1b]8;;https://example.com/\x1b\\x\x1b]8;;\x1b\\");
+    term.advance(b"\x1b[2K");
+    assert_eq!(
+        term.state()
+            .active_grid()
+            .row(0)
+            .first()
+            .map_or(0, |cell| cell.link),
+        0
+    );
+
+    term.advance(b"\x1b[1;1H\x1b]8;;https://example.com/\x1b\\x\x1b]8;;\x1b\\");
+    let id = term.state().active_grid().row(0)[0].link;
+    assert_ne!(id, 0);
+    term.advance(b"\x1bc");
+    assert_eq!(term.state().hyperlink(id), None);
+}

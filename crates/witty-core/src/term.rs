@@ -1,6 +1,6 @@
 //! The VT state machine: grid, scrollback, modes and escape sequence handling.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use base64::Engine as _;
 use vte::{Params, Perform};
@@ -22,6 +22,11 @@ enum DcsState {
 
 /// Largest Sixel payload accepted, so a runaway client cannot exhaust memory.
 const MAX_DCS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most distinct OSC 8 targets kept. Beyond this new links are dropped
+/// instead of letting a program that prints unique URIs grow memory without
+/// bound.
+const MAX_HYPERLINKS: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseMode {
@@ -120,6 +125,9 @@ pub struct TerminalState {
     pub palette: Palette,
     pub title: String,
     pub pen: Pen,
+    /// OSC 8 targets, indexed by cell link id minus one.
+    hyperlinks: Vec<String>,
+    hyperlink_ids: HashMap<String, u32>,
     pub responses: Vec<Vec<u8>>,
     pub bell: bool,
     pub dirty: bool,
@@ -157,6 +165,8 @@ impl TerminalState {
             palette: Palette::default(),
             title: String::new(),
             pen: Pen::default(),
+            hyperlinks: Vec::new(),
+            hyperlink_ids: HashMap::new(),
             responses: Vec::new(),
             bell: false,
             dirty: true,
@@ -563,6 +573,8 @@ impl TerminalState {
         self.palette = Palette::default();
         self.clipboard = None;
         self.pen = Pen::default();
+        self.hyperlinks.clear();
+        self.hyperlink_ids.clear();
         self.charsets = [Charset::Ascii; 4];
         self.active_charset = 0;
         self.last_printed = None;
@@ -1241,6 +1253,25 @@ impl TerminalState {
                     i += 2;
                 }
             }
+            b"8" => {
+                // `OSC 8 ; params ; URI ST`. An empty URI closes the link.
+                // The `id` parameter groups cells for a program that opens a
+                // link again later, which this terminal does not need.
+                let uri = if params.len() > 2 {
+                    params[2..]
+                        .iter()
+                        .map(|part| String::from_utf8_lossy(part))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                } else {
+                    String::new()
+                };
+                self.pen.link = if uri.is_empty() {
+                    0
+                } else {
+                    self.intern_hyperlink(&uri)
+                };
+            }
             b"10" => self.handle_osc_dynamic_color(params, 10),
             b"11" => self.handle_osc_dynamic_color(params, 11),
             b"52" => {
@@ -1262,6 +1293,27 @@ impl TerminalState {
             }
             _ => {}
         }
+    }
+
+    /// Intern an OSC 8 target so cells can refer to it with a small id.
+    fn intern_hyperlink(&mut self, uri: &str) -> u32 {
+        if let Some(&id) = self.hyperlink_ids.get(uri) {
+            return id;
+        }
+        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+            return 0;
+        }
+        let id = self.hyperlinks.len() as u32 + 1;
+        self.hyperlinks.push(uri.to_owned());
+        self.hyperlink_ids.insert(uri.to_owned(), id);
+        id
+    }
+
+    /// The target of an OSC 8 link, by the id stored in a cell.
+    pub fn hyperlink(&self, id: u32) -> Option<&str> {
+        id.checked_sub(1)
+            .and_then(|index| self.hyperlinks.get(index as usize))
+            .map(String::as_str)
     }
 
     fn handle_osc_dynamic_color(&mut self, params: &[&[u8]], code: u16) {

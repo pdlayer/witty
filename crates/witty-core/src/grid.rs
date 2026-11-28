@@ -41,6 +41,8 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub attrs: Attrs,
+    /// Identifier of the OSC 8 hyperlink covering this cell, or 0.
+    pub link: u32,
     /// First half of a double-width character.
     pub wide: bool,
     /// Second half of a double-width character.
@@ -61,11 +63,14 @@ impl Cell {
             fg: Color::Default,
             bg: Color::Default,
             attrs: DEFAULT_ATTRS,
+            link: 0,
             wide: false,
             continuation: false,
         }
     }
 
+    /// A blank cell with the pen's colors but no attributes or link. Erasing
+    /// is not printing, so it does not extend the hyperlink the pen carries.
     pub const fn blank_with(pen: Pen) -> Self {
         Self {
             ch: ' ',
@@ -73,6 +78,7 @@ impl Cell {
             fg: pen.fg,
             bg: pen.bg,
             attrs: DEFAULT_ATTRS,
+            link: 0,
             wide: false,
             continuation: false,
         }
@@ -99,6 +105,7 @@ fn cell_is_plain(cell: &Cell) -> bool {
         && cell.fg == Color::Default
         && cell.bg == Color::Default
         && cell.attrs == Attrs::default()
+        && cell.link == 0
         && !cell.wide
         && !cell.continuation
 }
@@ -183,6 +190,8 @@ pub struct Pen {
     pub fg: Color,
     pub bg: Color,
     pub attrs: Attrs,
+    /// OSC 8 hyperlink applied to printed text, or 0 for none.
+    pub link: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -631,6 +640,7 @@ impl Grid {
             fg: pen.fg,
             bg: pen.bg,
             attrs: pen.attrs,
+            link: pen.link,
             wide: false,
             continuation: false,
         };
@@ -738,6 +748,7 @@ impl Grid {
                 fg: pen.fg,
                 bg: pen.bg,
                 attrs: pen.attrs,
+                link: pen.link,
                 wide: false,
                 continuation: false,
             },
@@ -789,6 +800,7 @@ impl Grid {
                 fg: pen.fg,
                 bg: pen.bg,
                 attrs: pen.attrs,
+                link: pen.link,
                 wide,
                 continuation: false,
             },
@@ -803,6 +815,7 @@ impl Grid {
                     fg: pen.fg,
                     bg: pen.bg,
                     attrs: pen.attrs,
+                    link: pen.link,
                     wide: false,
                     continuation: true,
                 },
@@ -1091,6 +1104,7 @@ impl Grid {
             fg: pen.fg,
             bg: pen.bg,
             attrs: pen.attrs,
+            link: pen.link,
             wide: false,
             continuation: false,
         };

@@ -31,6 +31,8 @@ A fast, native, GPU-based terminal emulator for Linux.
   the cells they replace, so general-purpose fonts stay grid-aligned
 - IME support through winit, including a preedit overlay
 - Mouse reporting (X10 and SGR), bracketed paste, alternate-screen modes
+- OSC 8 hyperlinks: Ctrl underlines the link under the pointer, Ctrl+click
+  opens it
 - Images from Sixel and the Kitty graphics protocol (PNG, RGB and RGBA
   payloads, chunked uploads), scrolled and clipped with the text
 - Synchronized output (`CSI ? 2026`), so full-screen apps never show a

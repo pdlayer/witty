@@ -140,6 +140,8 @@ pub struct FrameOptions<'a> {
     pub settling: &'a [Settling],
     /// The cursor trail, drawn over the cells while it catches up.
     pub cursor_trail: Option<CursorTrail>,
+    /// OSC 8 link under the pointer while it is highlighted, or 0.
+    pub hover_link: u32,
 }
 
 impl Default for FrameOptions<'_> {
@@ -153,6 +155,7 @@ impl Default for FrameOptions<'_> {
             search: None,
             settling: &[],
             cursor_trail: None,
+            hover_link: 0,
         }
     }
 }
@@ -400,7 +403,8 @@ impl FrameBuilder {
                     let cell_x = opts.padding[0] + col as f32 * metrics.width;
                     let cell_y = opts.padding[1] + y as f32 * metrics.height;
                     let cell_width = metrics.width * if cell.wide { 2.0 } else { 1.0 };
-                    if cell.attrs.underline {
+                    let hovered = cell.link != 0 && cell.link == opts.hover_link;
+                    if cell.attrs.underline || hovered {
                         push_solid(
                             &mut frame,
                             cell_x,

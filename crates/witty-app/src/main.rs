@@ -250,6 +250,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 state.modifiers = modifiers.state();
+                state.update_hover();
             }
             WindowEvent::CursorMoved { position, .. } => state.cursor_moved(position),
             WindowEvent::MouseInput {
@@ -264,6 +265,7 @@ impl ApplicationHandler<UserEvent> for App {
                 state.focused = focused;
                 state.blink_on = true;
                 state.next_blink = Instant::now() + BLINK_INTERVAL;
+                state.update_hover();
                 state.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(text)) => state.ime_commit(text),
@@ -550,6 +552,8 @@ struct State {
     pending_echo: Option<PendingEcho>,
     /// The cursor trail, advanced once per frame.
     trail: TrailState,
+    /// OSC 8 link highlighted under the pointer, or 0.
+    hover_link: u32,
 }
 
 impl State {
@@ -676,6 +680,7 @@ impl State {
             settling: Vec::new(),
             pending_echo: None,
             trail: TrailState::new(Instant::now()),
+            hover_link: 0,
             next_blink: Instant::now() + BLINK_INTERVAL,
             next_animation_frame: Instant::now(),
             sync_started_at: None,
@@ -1014,6 +1019,8 @@ impl State {
             return;
         }
         self.resize(size);
+        // Output and scrolling move the cells under a stationary pointer.
+        self.update_hover();
 
         self.update_cursor_trail();
         self.settling
@@ -1035,6 +1042,7 @@ impl State {
                 cursor_trail: self.trail.rendering.then_some(CursorTrail {
                     corners: self.trail.corners,
                 }),
+                hover_link: self.hover_link,
             };
             self.frame_builder.build(
                 &mut self.fonts,
@@ -1476,6 +1484,7 @@ impl State {
     fn cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         debug!(x = position.x, y = position.y, "cursor moved");
         self.mouse_pos = position;
+        self.update_hover();
 
         if self.selecting {
             self.drag_select(position);
@@ -1490,6 +1499,49 @@ impl State {
         }
     }
 
+    /// Highlight the OSC 8 link under the pointer while Ctrl is held.
+    fn update_hover(&mut self) {
+        let link = if self.focused && self.modifiers.control_key() {
+            let (col, row) = self.screen_cell(self.mouse_pos);
+            self.term.state().visible_row(row).get(col).link
+        } else {
+            0
+        };
+        if link == self.hover_link {
+            return;
+        }
+        self.hover_link = link;
+        self.window.set_cursor(if link == 0 {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Pointer
+        });
+        self.window.request_redraw();
+    }
+
+    fn link_under_pointer(&self) -> Option<String> {
+        let (col, row) = self.screen_cell(self.mouse_pos);
+        let state = self.term.state();
+        let id = state.visible_row(row).get(col).link;
+        state.hyperlink(id).map(str::to_owned)
+    }
+
+    /// Open a link from the program's output. A URI that starts with `-`
+    /// would reach the opener as an option, so it is rejected.
+    fn open_link(&self, uri: &str) {
+        if uri.is_empty() || uri.starts_with('-') || uri.chars().any(char::is_control) {
+            return;
+        }
+        match std::process::Command::new("xdg-open").arg(uri).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => warn!("cannot open {uri}: {error}"),
+        }
+    }
+
     fn mouse_button(&mut self, element: ElementState, button: MouseButton) {
         debug!(?element, ?button, "mouse button");
         let pressed = element == ElementState::Pressed;
@@ -1500,6 +1552,16 @@ impl State {
             _ => return,
         };
         self.mouse_button_down = if pressed { Some(code) } else { None };
+
+        // Ctrl+click opens a link even when the program tracks the mouse.
+        if pressed
+            && button == MouseButton::Left
+            && self.modifiers.control_key()
+            && let Some(uri) = self.link_under_pointer()
+        {
+            self.open_link(&uri);
+            return;
+        }
 
         let mode = self.term.state().modes.mouse_mode;
         let shift = self.modifiers.shift_key();
