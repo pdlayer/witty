@@ -70,6 +70,110 @@ struct PendingEcho {
     before: [char; 2],
 }
 
+/// How often `--perf` prints a window of measurements.
+const PERF_REPORT_INTERVAL: Duration = Duration::from_secs(2);
+/// A longer gap between frames is idle time, not frame pacing.
+const PERF_IDLE_FRAME: Duration = Duration::from_millis(250);
+/// Most samples kept per window, so a burst of tiny frames cannot grow memory.
+const PERF_MAX_SAMPLES: usize = 8192;
+
+/// Latency and frame-time samples printed by `--perf`.
+struct Perf {
+    enabled: bool,
+    window_started: Instant,
+    frames: u32,
+    build: Vec<Duration>,
+    render: Vec<Duration>,
+    intervals: Vec<Duration>,
+    input: Vec<Duration>,
+    last_frame: Option<Instant>,
+}
+
+impl Perf {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            window_started: Instant::now(),
+            frames: 0,
+            build: Vec::new(),
+            render: Vec::new(),
+            intervals: Vec::new(),
+            input: Vec::new(),
+            last_frame: None,
+        }
+    }
+
+    fn frame(&mut self, at: Instant, build: Duration, render: Duration) {
+        if !self.enabled {
+            return;
+        }
+        self.frames += 1;
+        if self.build.len() < PERF_MAX_SAMPLES {
+            self.build.push(build);
+            self.render.push(render);
+        }
+        if let Some(last) = self.last_frame {
+            let interval = at.saturating_duration_since(last);
+            if interval <= PERF_IDLE_FRAME && self.intervals.len() < PERF_MAX_SAMPLES {
+                self.intervals.push(interval);
+            }
+        }
+        self.last_frame = Some(at);
+    }
+
+    /// Key press to the first frame with the shell's response.
+    fn input(&mut self, latency: Duration) {
+        if self.enabled && self.input.len() < PERF_MAX_SAMPLES {
+            self.input.push(latency);
+        }
+    }
+
+    fn report(&mut self, at: Instant) {
+        if !self.enabled || self.frames == 0 {
+            return;
+        }
+        let window = at.saturating_duration_since(self.window_started);
+        if window < PERF_REPORT_INTERVAL {
+            return;
+        }
+        let fps = self.frames as f64 / window.as_secs_f64();
+        let input_samples = self.input.len();
+        let (build_p50, build_p99) = percentiles(std::mem::take(&mut self.build));
+        let (render_p50, render_p99) = percentiles(std::mem::take(&mut self.render));
+        let (frame_p50, frame_p99) = percentiles(std::mem::take(&mut self.intervals));
+        let (input_p50, input_p99) = percentiles(std::mem::take(&mut self.input));
+        info!(
+            frames = self.frames,
+            fps = format!("{fps:.1}"),
+            build_p50_us = build_p50,
+            build_p99_us = build_p99,
+            render_p50_us = render_p50,
+            render_p99_us = render_p99,
+            frame_p50_us = frame_p50,
+            frame_p99_us = frame_p99,
+            input_samples,
+            input_p50_us = input_p50,
+            input_p99_us = input_p99,
+            "perf"
+        );
+        self.frames = 0;
+        self.window_started = at;
+    }
+}
+
+/// Median and 99th percentile in microseconds.
+fn percentiles(mut samples: Vec<Duration>) -> (u128, u128) {
+    if samples.is_empty() {
+        return (0, 0);
+    }
+    samples.sort_unstable();
+    let at = |p: f64| {
+        let index = (((samples.len() - 1) as f64) * p).round() as usize;
+        samples[index].as_micros()
+    };
+    (at(0.5), at(0.99))
+}
+
 /// What a mouse drag selects, decided by how many clicks started it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectMode {
@@ -97,7 +201,9 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let perf = args.iter().position(|arg| arg == "--perf");
+    let perf = perf.map(|index| args.remove(index)).is_some();
     match args.first().map(String::as_str) {
         Some("config") => return config_tui::run(Config::path()),
         Some("--version" | "-V") => {
@@ -130,7 +236,7 @@ fn main() -> Result<()> {
         None
     };
 
-    run_gui(config, config_path, command)
+    run_gui(config, config_path, command, perf)
 }
 
 fn print_help() {
@@ -143,6 +249,7 @@ fn print_help() {
          \n\
          OPTIONS:\n    \
              -e, --execute <COMMAND> [ARGS...]  run a command instead of the shell\n    \
+             --perf                             log input latency and frame times\n    \
              -h, --help                         print this help\n    \
              -V, --version                      print the version\n\
          \n\
@@ -164,6 +271,7 @@ fn run_gui(
     config: Config,
     config_path: PathBuf,
     command: Option<(String, Vec<String>)>,
+    perf: bool,
 ) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -173,6 +281,7 @@ fn run_gui(
         config,
         config_path,
         command,
+        perf,
         proxy,
         state: None,
     };
@@ -184,6 +293,7 @@ struct App {
     config: Config,
     config_path: PathBuf,
     command: Option<(String, Vec<String>)>,
+    perf: bool,
     proxy: EventLoopProxy<UserEvent>,
     state: Option<State>,
 }
@@ -197,6 +307,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.config.clone(),
             self.config_path.clone(),
             self.command.clone(),
+            self.perf,
             self.proxy.clone(),
             event_loop,
         ) {
@@ -512,6 +623,11 @@ struct State {
     perf_frames: u32,
     perf_build: Duration,
     perf_render: Duration,
+    /// Rolling measurements for `--perf`.
+    perf: Perf,
+    /// When the last key was sent, and whether output arrived since.
+    key_sent_at: Option<Instant>,
+    key_answered: bool,
     ime_area: Option<(f64, f64, u32, u32)>,
     pty_pending: bool,
     pty_activity: bool,
@@ -561,6 +677,7 @@ impl State {
         config: Config,
         config_path: PathBuf,
         command: Option<(String, Vec<String>)>,
+        perf: bool,
         proxy: EventLoopProxy<UserEvent>,
         event_loop: &ActiveEventLoop,
     ) -> Result<Self> {
@@ -655,6 +772,9 @@ impl State {
             perf_frames: 0,
             perf_build: Duration::ZERO,
             perf_render: Duration::ZERO,
+            perf: Perf::new(perf),
+            key_sent_at: None,
+            key_answered: false,
             ime_area: None,
             pty_pending: false,
             pty_activity: false,
@@ -797,6 +917,10 @@ impl State {
             }
         }
         self.pty_pending = pending;
+
+        if received && self.key_sent_at.is_some() {
+            self.key_answered = true;
+        }
 
         if received {
             self.collect_echo();
@@ -1060,6 +1184,23 @@ impl State {
             .renderer
             .render(&frame, self.fonts.atlas(), atlas_dirty);
         let render_time = render_started.elapsed();
+
+        let presented = Instant::now();
+        self.perf.frame(presented, build_time, render_time);
+        if let Some(sent) = self.key_sent_at {
+            let latency = presented.saturating_duration_since(sent);
+            if self.key_answered && latency <= ECHO_TIMEOUT {
+                self.perf.input(latency);
+                self.key_sent_at = None;
+                self.key_answered = false;
+            } else if latency > ECHO_TIMEOUT {
+                // The shell did not answer within the echo window, so this
+                // was not an interactive round trip.
+                self.key_sent_at = None;
+                self.key_answered = false;
+            }
+        }
+        self.perf.report(presented);
 
         self.perf_frames += 1;
         self.perf_build += build_time;
@@ -1333,6 +1474,8 @@ impl State {
             // (or caret notation for a control key) at the cursor, and those
             // glyphs animate once they land there.
             self.pending_echo = self.echo_for(&event, modifiers);
+            self.key_sent_at = self.pending_echo.map(|pending| pending.at);
+            self.key_answered = false;
             self.write_pty(&bytes);
             self.window.request_redraw();
         }
@@ -2138,7 +2281,7 @@ mod tests {
     use super::track_alt_owner;
     use super::{
         PendingEcho, TrailSettings, TrailState, ease_trail, echoed_glyphs, line_selection,
-        motion_report, shell_quote, typed_char, word_selection,
+        motion_report, percentiles, shell_quote, typed_char, word_selection,
     };
     use std::time::{Duration, Instant};
     use winit::keyboard::ModifiersState;
@@ -2459,5 +2602,12 @@ mod tests {
     #[test]
     fn empty_is_quoted() {
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn percentiles_come_from_the_sorted_samples() {
+        let samples = (1..=100).map(Duration::from_millis).collect();
+        assert_eq!(percentiles(samples), (51_000, 99_000));
+        assert_eq!(percentiles(Vec::new()), (0, 0));
     }
 }
