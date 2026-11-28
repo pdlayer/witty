@@ -1,78 +1,68 @@
 # witty
 
-witty gives Linux developers a native GPU terminal without pulling in a
-desktop suite.
-
-## Why
-
-Most Linux terminals arrive with a desktop environment, or ask you to learn a
-configuration language before the window feels like yours. If you spend the
-day in a shell, that means a toolkit you did not choose or settings you cannot
-explain to a colleague. witty is a terminal written in Rust on Vulkan and
-winit: one binary, one JSONC file, truecolor, ligatures, IME and scrollback,
-with a software renderer when Vulkan is unavailable.
+A fast, native, GPU-based terminal emulator for Linux.
 
 > Status: **0.1 / early**. Linux only. Wayland (KDE first) and X11 are the
 > supported backends. macOS is not supported and has no planned support.
 > Windows is planned for later.
 
-## What you get
+## Features
 
-- **Colors your tools expect.** Truecolor, the full 256-color palette and 16
-  configurable ANSI colors, including palette changes sent by programs over
-  OSC 4/10/11.
-- **Find what scrolled past.** Scrollback with search (`Ctrl+Shift+F`),
-  selection and clipboard; double-click selects a word, triple-click a line,
-  and dragging past an edge keeps scrolling.
-- **Programs get the terminal they expect.** Mouse reporting (X10 and SGR),
-  bracketed paste, alternate-screen modes, synchronized output
-  (`CSI ? 2026`) so a frame is never shown half-drawn, and wheel-to-arrow
-  scrolling in pagers (`CSI ? 1007`).
-- **Your fonts, not a fallback.** Ligatures, wide characters, color emoji and
-  fallback fonts; ligatures only apply when they fill the cells they replace,
-  so general-purpose fonts stay grid-aligned.
-- **Type in your language.** IME with a preedit overlay, and shortcuts matched
-  by physical key, so `Ctrl+Shift+C` still works on a Russian layout.
-- **Tune it in one file.** A JSONC config for font, colors, padding, scrollback
-  and cursor trail, plus `witty config` to edit it in a TUI.
-- **It still opens without Vulkan.** The software renderer blends the same
-  quads when the GPU path is unavailable.
+- Vulkan renderer with a glyph atlas and batched quad rendering
+- Software fallback using `softbuffer` when Vulkan initialization fails
+- Truecolor, the full 256-color palette and 16 configurable ANSI colors
+- Scrollback with search (`Ctrl+Shift+F`), selection and clipboard
+- Double-click selects a word, triple-click selects a line; dragging past the
+  edge scrolls
+- Ligatures, bold/italic/dim/underline/strikethrough, wide characters,
+  color emoji and fallback fonts. Ligatures are only applied when they fill
+  the cells they replace, so general-purpose fonts stay grid-aligned
+- IME support through winit, including a preedit overlay
+- Mouse reporting (X10 and SGR), bracketed paste, alternate-screen modes
+- Synchronized output (`CSI ? 2026`), so full-screen apps never show a
+  half-drawn frame
+- The wheel scrolls pagers and editors on the alternate screen (`CSI ? 1007`)
+- A broad JSONC config, and `witty config` to edit it in a TUI
+- CPU-side text layout shared by both renderers, so the fallback looks
+  the same as the GPU path
 
-## Quick start
+## Building
 
-You need Rust 1.88 or newer. A Vulkan loader and driver are optional at
-runtime; the build needs `glslc` (shaderc) **or** `glslangValidator`, because
-`shaders/text.vert` and `shaders/text.frag` are compiled by the build script
-and no `shaderc` crate is vendored.
+Requirements:
 
-1. Install a shader compiler:
+- Rust 1.88 or newer
+- A Vulkan loader and driver for the GPU path (optional at runtime)
+- `glslc` (shaderc) **or** `glslangValidator` at build time. The build script
+  compiles `shaders/text.vert` and `shaders/text.frag`; no `shaderc` crate
+  is vendored.
 
-   ```sh
-   # Arch
-   sudo pacman -S shaderc
+Install the shader compiler for your distribution:
 
-   # Debian / Ubuntu
-   sudo apt install glslc
+```sh
+# Arch
+sudo pacman -S shaderc
 
-   # Fedora
-   sudo dnf install glslc
-   ```
+# Debian / Ubuntu
+sudo apt install glslc
 
-2. Build and start it:
+# Fedora
+sudo dnf install glslc
+```
 
-   ```sh
-   cargo build --release
-   ./target/release/witty
-   ```
+Then:
 
-3. You should see a terminal window with your shell prompt. If the window
-   stays black, force the software renderer:
+```sh
+cargo build --release
+./target/release/witty
+```
 
-   ```sh
-   WITTY_RENDERER=cpu ./target/release/witty
-   ```
+If the window stays black, force the software renderer:
 
-To keep the binary on `PATH`:
+```sh
+WITTY_RENDERER=cpu ./target/release/witty
+```
+
+To install the binary somewhere on `PATH`:
 
 ```sh
 install -Dm755 target/release/witty ~/.local/bin/witty
@@ -96,17 +86,6 @@ witty --version
 | `WITTY_RENDERER` | Override the configured renderer: `auto`, `gpu` or `cpu` |
 | `RUST_LOG` | Log filter, e.g. `warn,witty=debug` |
 | `SHELL` | Shell used when `shell` is not set in the config |
-
-## Your data
-
-Your settings live in `$XDG_CONFIG_HOME/witty/config.jsonc`, or
-`~/.config/witty/config.jsonc` when `XDG_CONFIG_HOME` is unset. It is a plain
-text file that `witty config` creates and edits; delete it and witty starts
-with defaults.
-
-Scrollback stays in memory and is not written to disk. Clipboard text goes
-through the system clipboard. witty makes no network requests: there is no
-telemetry, update check or account.
 
 ## Configuration
 
