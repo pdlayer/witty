@@ -39,6 +39,16 @@ const MAX_HYPERLINK_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const KEYBOARD_FLAGS: u16 = 1 | 2 | 8 | 16;
 /// Deepest keyboard flag stack kept per screen.
 const MAX_KEYBOARD_STACK: usize = 32;
+/// Most OSC 133 prompt marks kept.
+const MAX_PROMPT_MARKS: usize = 4096;
+
+/// A prompt or command-output start reported by OSC 133, in absolute rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptMark {
+    pub row: i64,
+    /// True for the start of a command's output, false for a prompt.
+    pub command: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseMode {
@@ -133,6 +143,16 @@ fn link_id(params: &[u8]) -> &[u8] {
         .unwrap_or(b"")
 }
 
+/// The local path of a `file://host/path` URI.
+fn parse_file_uri(uri: &[u8]) -> Option<String> {
+    let rest = uri.strip_prefix(b"file://")?;
+    let path = match rest.iter().position(|&byte| byte == b'/') {
+        Some(index) => &rest[index..],
+        None => b"/",
+    };
+    Some(String::from_utf8_lossy(path).into_owned())
+}
+
 /// All terminal state except the parser itself.
 pub struct TerminalState {
     pub main: Grid,
@@ -152,6 +172,10 @@ pub struct TerminalState {
     /// but different `id` parameters stay separate.
     hyperlink_ids: HashMap<(Arc<str>, Arc<str>), u32>,
     hyperlink_bytes: usize,
+    /// OSC 133 prompt and command-output rows.
+    marks: Vec<PromptMark>,
+    /// OSC 7 working directory.
+    cwd: Option<String>,
     /// Kitty keyboard flag stacks, one for the main and one for the
     /// alternate screen.
     keyboard: [Vec<u16>; 2],
@@ -195,6 +219,8 @@ impl TerminalState {
             hyperlinks: Vec::new(),
             hyperlink_ids: HashMap::new(),
             hyperlink_bytes: 0,
+            marks: Vec::new(),
+            cwd: None,
             keyboard: [Vec::new(), Vec::new()],
             responses: Vec::new(),
             bell: false,
@@ -503,6 +529,7 @@ impl TerminalState {
     fn push_history_row(&mut self, row: GridRow) {
         let old = if self.scrollback.len() >= self.scrollback_limit {
             self.graphics.trim_history();
+            self.trim_marks();
             self.scrollback.pop_front()
         } else {
             None
@@ -605,6 +632,8 @@ impl TerminalState {
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
         self.hyperlink_bytes = 0;
+        self.marks.clear();
+        self.cwd = None;
         self.keyboard = [Vec::new(), Vec::new()];
         self.charsets = [Charset::Ascii; 4];
         self.active_charset = 0;
@@ -1075,6 +1104,7 @@ impl TerminalState {
                     }
                     3 => {
                         self.scrollback.clear();
+                        self.marks.clear();
                         self.scroll_offset = 0;
                         // The saved lines are gone, and so are their images.
                         self.graphics.clear_screen(screen);
@@ -1308,6 +1338,16 @@ impl TerminalState {
                     self.intern_hyperlink(link_id(field), &uri)
                 };
             }
+            b"7" => {
+                if let Some(path) = parse_file_uri(params.get(1).copied().unwrap_or(b"")) {
+                    self.cwd = Some(path);
+                }
+            }
+            b"133" => match params.get(1).copied().unwrap_or(b"") {
+                b"A" | b"P" => self.push_mark(false),
+                b"C" => self.push_mark(true),
+                _ => {}
+            },
             b"10" => self.handle_osc_dynamic_color(params, 10),
             b"11" => self.handle_osc_dynamic_color(params, 11),
             b"52" => {
@@ -1357,6 +1397,37 @@ impl TerminalState {
         id.checked_sub(1)
             .and_then(|index| self.hyperlinks.get(index as usize))
             .map(|uri| &**uri)
+    }
+
+    /// Prompt and command-output marks reported by OSC 133.
+    pub fn prompt_marks(&self) -> &[PromptMark] {
+        &self.marks
+    }
+
+    /// Working directory reported by OSC 7.
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    fn push_mark(&mut self, command: bool) {
+        if self.alt_active {
+            return;
+        }
+        let row = self.absolute_row() as i64;
+        if self.marks.last().is_some_and(|mark| mark.row == row) {
+            return;
+        }
+        self.marks.push(PromptMark { row, command });
+        if self.marks.len() > MAX_PROMPT_MARKS {
+            self.marks.drain(..self.marks.len() - MAX_PROMPT_MARKS);
+        }
+    }
+
+    fn trim_marks(&mut self) {
+        self.marks.retain(|mark| mark.row > 0);
+        for mark in &mut self.marks {
+            mark.row -= 1;
+        }
     }
 
     /// Current kitty keyboard flags for the active screen.

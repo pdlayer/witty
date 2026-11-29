@@ -262,6 +262,7 @@ fn print_help() {
          KEY BINDINGS:\n    \
              Ctrl+Shift+C / V     copy, paste\n    \
              Ctrl+Shift+F         search scrollback\n    \
+             Ctrl+Shift+Up/Down   previous, next prompt\n    \
              Ctrl+Shift+ +/-      font size\n    \
              Shift+PageUp/Down    scroll\n    \
              Shift+Insert         paste",
@@ -951,7 +952,14 @@ impl State {
                 self.refresh_search_throttled();
             }
 
-            let title = self.term.state().title.clone();
+            // A shell that reports its directory with OSC 7 and sets no title
+            // gets the directory in the window title.
+            let state = self.term.state();
+            let title = if state.title.is_empty() {
+                state.cwd().unwrap_or("").to_string()
+            } else {
+                state.title.clone()
+            };
             if !title.is_empty() && title != self.title {
                 self.window.set_title(&format!("{title} — witty"));
                 self.title = title;
@@ -1368,6 +1376,41 @@ impl State {
         self.window.request_redraw();
     }
 
+    /// Scroll so the previous or next OSC 133 prompt is at the top.
+    fn jump_prompt(&mut self, direction: isize) {
+        let state = self.term.state();
+        let history = state.history_len();
+        let anchor = if state.scroll_offset == 0 {
+            (history + state.active_grid().cursor.y) as i64
+        } else {
+            state.visible_start() as i64
+        };
+        let target = if direction < 0 {
+            state
+                .prompt_marks()
+                .iter()
+                .rev()
+                .find(|mark| !mark.command && mark.row < anchor)
+                .map(|mark| mark.row)
+        } else {
+            state
+                .prompt_marks()
+                .iter()
+                .find(|mark| !mark.command && mark.row > anchor)
+                .map(|mark| mark.row)
+        };
+        let Some(row) = target else {
+            return;
+        };
+        let offset = if row >= history as i64 {
+            0
+        } else {
+            (history as i64 - row) as usize
+        };
+        self.term.state_mut().scroll_offset = offset.min(history);
+        self.window.request_redraw();
+    }
+
     fn refresh_search(&mut self) {
         self.last_search_refresh = Some(Instant::now());
         self.search_stale = false;
@@ -1433,6 +1476,8 @@ impl State {
                     self.config.font.size = self.base_font_size;
                     self.rebuild_fonts();
                 }
+                Shortcut::PreviousPrompt => self.jump_prompt(-1),
+                Shortcut::NextPrompt => self.jump_prompt(1),
             }
             return;
         }

@@ -13,6 +13,8 @@ pub enum Shortcut {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    PreviousPrompt,
+    NextPrompt,
 }
 
 /// Match shortcuts against the physical key, not the produced character.
@@ -35,6 +37,8 @@ pub fn shortcut(physical_key: PhysicalKey, modifiers: ModifiersState) -> Option<
         KeyCode::Equal | KeyCode::NumpadAdd => Some(Shortcut::ZoomIn),
         KeyCode::Minus | KeyCode::NumpadSubtract => Some(Shortcut::ZoomOut),
         KeyCode::Digit0 | KeyCode::Numpad0 => Some(Shortcut::ZoomReset),
+        KeyCode::ArrowUp => Some(Shortcut::PreviousPrompt),
+        KeyCode::ArrowDown => Some(Shortcut::NextPrompt),
         _ => None,
     }
 }
@@ -588,6 +592,8 @@ mod tests {
             (KeyCode::NumpadSubtract, Shortcut::ZoomOut),
             (KeyCode::Digit0, Shortcut::ZoomReset),
             (KeyCode::Numpad0, Shortcut::ZoomReset),
+            (KeyCode::ArrowUp, Shortcut::PreviousPrompt),
+            (KeyCode::ArrowDown, Shortcut::NextPrompt),
         ];
         for (code, expected) in cases {
             assert_eq!(

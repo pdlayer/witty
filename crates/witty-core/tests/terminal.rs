@@ -961,3 +961,34 @@ fn osc8_links_with_different_ids_stay_separate() {
     assert_ne!(row[0].link, 0);
     assert_ne!(row[0].link, row[1].link);
 }
+
+#[test]
+fn osc133_marks_prompts_and_command_output() {
+    let mut term = Terminal::new(20, 4, 100);
+    term.advance(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ls\r\n\x1b]133;C\x1b\\out\r\n");
+
+    let marks = term.state().prompt_marks();
+    assert_eq!(marks.len(), 2);
+    assert!(!marks[0].command);
+    assert_eq!(marks[0].row, 0);
+    assert!(marks[1].command);
+    assert_eq!(marks[1].row, 1);
+}
+
+#[test]
+fn prompt_marks_leave_with_the_history() {
+    let mut term = Terminal::new(10, 2, 1);
+    term.advance(b"\x1b]133;A\x1b\\$");
+    assert_eq!(term.state().prompt_marks().len(), 1);
+    term.advance(b"\r\n\r\n\r\n");
+    assert!(term.state().prompt_marks().is_empty());
+}
+
+#[test]
+fn osc7_reports_the_working_directory() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.advance(b"\x1b]7;file://meow/home/pdlayer/proj\x1b\\");
+    assert_eq!(term.state().cwd(), Some("/home/pdlayer/proj"));
+    term.advance(b"\x1b]7;file:///tmp\x1b\\");
+    assert_eq!(term.state().cwd(), Some("/tmp"));
+}
