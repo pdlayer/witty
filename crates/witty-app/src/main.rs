@@ -38,6 +38,9 @@ use crate::search::SearchState;
 use crate::selection::selection_text;
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// A small cursor hop this soon before a real jump is treated as part of the
+/// jump, not as the place the jump started from.
+const SMALL_MOVE_GRACE: Duration = Duration::from_millis(80);
 /// Animation frame interval while a trail or a settling glyph is moving.
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(8);
 /// How long a synchronized update may hold the screen before the frame is
@@ -2081,6 +2084,11 @@ struct TrailState {
     target_due: bool,
     /// Whether the dwell gate was open on the previous frame.
     rested: bool,
+    /// The position before the last small move, and when it happened. `clear`
+    /// prints a newline and then homes the cursor, so the real jump started
+    /// one line above where the trail would otherwise begin.
+    before_small_move: [[f32; 2]; 4],
+    small_move_at: Instant,
 }
 
 impl TrailState {
@@ -2095,6 +2103,8 @@ impl TrailState {
             updated_at: now,
             target_due: false,
             rested: true,
+            before_small_move: [[0.0; 2]; 4],
+            small_move_at: now,
         }
     }
 
@@ -2109,6 +2119,8 @@ impl TrailState {
         self.target_due = false;
         self.settled_at = now;
         self.updated_at = now;
+        self.before_small_move = target;
+        self.small_move_at = now;
     }
 
     /// Advance one frame. `target` is the cursor's quad in cell units.
@@ -2152,7 +2164,17 @@ impl TrailState {
                 // origin, so a real jump still trails; the rest of a burst
                 // follows the cursor, so a later trail cannot start from a
                 // position the cursor left long ago.
-                self.corners = if self.rested { self.target } else { target };
+                self.corners = if self.rested {
+                    // A newline right before `clear` moved the cursor one
+                    // line down. Start the real jump above that hop.
+                    if now.saturating_duration_since(self.small_move_at) <= SMALL_MOVE_GRACE {
+                        self.before_small_move
+                    } else {
+                        self.target
+                    }
+                } else {
+                    target
+                };
                 self.target = target;
                 self.rested = rested;
                 self.updated_at = now;
@@ -2168,6 +2190,10 @@ impl TrailState {
                 self.rested = rested;
                 self.updated_at = now;
                 return;
+            }
+            if self.corners != target {
+                self.before_small_move = self.corners;
+                self.small_move_at = now;
             }
             self.corners = target;
             self.rested = rested;
@@ -2566,6 +2592,26 @@ mod tests {
             now += ms(16);
         }
         assert!(!trail.rendering);
+    }
+
+    #[test]
+    fn a_clear_after_a_newline_trails_from_before_the_newline() {
+        let start = Instant::now();
+        let mut trail = TrailState::new(start);
+        let line4 = rect(0.0, 4.0);
+        let line5 = rect(0.0, 5.0);
+        let home = rect(0.0, 0.0);
+        trail.update(start, Some((0, 4)), line4, 1, &SETTINGS);
+        trail.update(start + ms(200), Some((0, 4)), line4, 1, &SETTINGS);
+        // Enter echoes the newline: one row down, no explicit placement.
+        trail.update(start + ms(210), Some((0, 5)), line5, 1, &SETTINGS);
+        // `clear` homes the cursor 20 ms later.
+        trail.update(start + ms(230), Some((0, 0)), home, 2, &SETTINGS);
+        // Once the dwell passes, the jump starts above the newline.
+        trail.update(start + ms(400), Some((0, 0)), home, 2, &SETTINGS);
+        assert!(trail.rendering);
+        assert_eq!(trail.corners, line4);
+        assert_eq!(trail.target, home);
     }
 
     #[test]

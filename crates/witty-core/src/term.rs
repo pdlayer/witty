@@ -1,6 +1,7 @@
 //! The VT state machine: grid, scrollback, modes and escape sequence handling.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use vte::{Params, Perform};
@@ -27,6 +28,11 @@ const MAX_DCS_BYTES: usize = 16 * 1024 * 1024;
 /// instead of letting a program that prints unique URIs grow memory without
 /// bound.
 const MAX_HYPERLINKS: usize = 64 * 1024;
+/// Longest OSC 8 target kept. A longer one is treated as no link.
+const MAX_HYPERLINK_BYTES: usize = 2048;
+/// Total bytes of OSC 8 targets kept, so a long session cannot grow the table
+/// without bound even though individual targets are short.
+const MAX_HYPERLINK_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Kitty keyboard protocol flags this terminal implements: disambiguate,
 /// event types, all keys as escape codes and associated text.
@@ -119,6 +125,14 @@ fn used_len(row: &[Cell]) -> usize {
     end
 }
 
+/// The `id=` value of an OSC 8 parameter field, if any.
+fn link_id(params: &[u8]) -> &[u8] {
+    params
+        .split(|&byte| byte == b':')
+        .find_map(|part| part.strip_prefix(b"id="))
+        .unwrap_or(b"")
+}
+
 /// All terminal state except the parser itself.
 pub struct TerminalState {
     pub main: Grid,
@@ -131,9 +145,13 @@ pub struct TerminalState {
     pub palette: Palette,
     pub title: String,
     pub pen: Pen,
-    /// OSC 8 targets, indexed by cell link id minus one.
-    hyperlinks: Vec<String>,
-    hyperlink_ids: HashMap<String, u32>,
+    /// OSC 8 targets, indexed by cell link id minus one. Shared with the key
+    /// map so a target is stored once.
+    hyperlinks: Vec<Arc<str>>,
+    /// `(id parameter, target)` to link id, so two spans with the same URL
+    /// but different `id` parameters stay separate.
+    hyperlink_ids: HashMap<(Arc<str>, Arc<str>), u32>,
+    hyperlink_bytes: usize,
     /// Kitty keyboard flag stacks, one for the main and one for the
     /// alternate screen.
     keyboard: [Vec<u16>; 2],
@@ -176,6 +194,7 @@ impl TerminalState {
             pen: Pen::default(),
             hyperlinks: Vec::new(),
             hyperlink_ids: HashMap::new(),
+            hyperlink_bytes: 0,
             keyboard: [Vec::new(), Vec::new()],
             responses: Vec::new(),
             bell: false,
@@ -585,6 +604,7 @@ impl TerminalState {
         self.pen = Pen::default();
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
+        self.hyperlink_bytes = 0;
         self.keyboard = [Vec::new(), Vec::new()];
         self.charsets = [Charset::Ascii; 4];
         self.active_charset = 0;
@@ -1267,21 +1287,25 @@ impl TerminalState {
             }
             b"8" => {
                 // `OSC 8 ; params ; URI ST`. An empty URI closes the link.
-                // The `id` parameter groups cells for a program that opens a
-                // link again later, which this terminal does not need.
-                let uri = if params.len() > 2 {
-                    params[2..]
+                // The `id` parameter only groups cells: two spans with the
+                // same target but different ids stay separate.
+                let field = params.get(1).copied().unwrap_or(b"");
+                let uri_len = params
+                    .get(2..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|part| part.len())
+                    .sum::<usize>()
+                    + params.len().saturating_sub(3);
+                self.pen.link = if uri_len == 0 || uri_len > MAX_HYPERLINK_BYTES {
+                    0
+                } else {
+                    let uri = params[2..]
                         .iter()
                         .map(|part| String::from_utf8_lossy(part))
                         .collect::<Vec<_>>()
-                        .join(";")
-                } else {
-                    String::new()
-                };
-                self.pen.link = if uri.is_empty() {
-                    0
-                } else {
-                    self.intern_hyperlink(&uri)
+                        .join(";");
+                    self.intern_hyperlink(link_id(field), &uri)
                 };
             }
             b"10" => self.handle_osc_dynamic_color(params, 10),
@@ -1308,16 +1332,23 @@ impl TerminalState {
     }
 
     /// Intern an OSC 8 target so cells can refer to it with a small id.
-    fn intern_hyperlink(&mut self, uri: &str) -> u32 {
-        if let Some(&id) = self.hyperlink_ids.get(uri) {
-            return id;
+    fn intern_hyperlink(&mut self, id: &[u8], uri: &str) -> u32 {
+        let key = (
+            Arc::<str>::from(String::from_utf8_lossy(id).as_ref()),
+            Arc::<str>::from(uri),
+        );
+        if let Some(&existing) = self.hyperlink_ids.get(&key) {
+            return existing;
         }
-        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+        if self.hyperlinks.len() >= MAX_HYPERLINKS
+            || self.hyperlink_bytes + key.1.len() > MAX_HYPERLINK_TOTAL_BYTES
+        {
             return 0;
         }
         let id = self.hyperlinks.len() as u32 + 1;
-        self.hyperlinks.push(uri.to_owned());
-        self.hyperlink_ids.insert(uri.to_owned(), id);
+        self.hyperlink_bytes += key.1.len();
+        self.hyperlinks.push(Arc::clone(&key.1));
+        self.hyperlink_ids.insert(key, id);
         id
     }
 
@@ -1325,7 +1356,7 @@ impl TerminalState {
     pub fn hyperlink(&self, id: u32) -> Option<&str> {
         id.checked_sub(1)
             .and_then(|index| self.hyperlinks.get(index as usize))
-            .map(String::as_str)
+            .map(|uri| &**uri)
     }
 
     /// Current kitty keyboard flags for the active screen.

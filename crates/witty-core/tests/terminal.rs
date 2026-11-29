@@ -941,3 +941,23 @@ fn kitty_keyboard_flags_are_per_screen_and_mask_unsupported_bits() {
     term.advance(b"\x1b[?1049l");
     assert_eq!(term.state().keyboard_flags(), 1);
 }
+
+#[test]
+fn osc8_drops_an_oversized_target() {
+    let mut term = Terminal::new(10, 3, 100);
+    let mut sequence = b"\x1b]8;;https://example.com/".to_vec();
+    sequence.extend_from_slice(&[b'a'; 4096]);
+    sequence.extend_from_slice(b"\x1b\\x");
+    term.advance(&sequence);
+    assert_eq!(term.state().active_grid().row(0)[0].link, 0);
+}
+
+#[test]
+fn osc8_links_with_different_ids_stay_separate() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.advance(b"\x1b]8;id=a;https://example.com\x1b\\a\x1b]8;id=b;https://example.com\x1b\\b");
+
+    let row = term.state().active_grid().row(0);
+    assert_ne!(row[0].link, 0);
+    assert_ne!(row[0].link, row[1].link);
+}
