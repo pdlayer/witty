@@ -1181,6 +1181,7 @@ impl State {
                     corners: self.trail.corners,
                 }),
                 hover_link: self.hover_link,
+                blink_on: self.blink_on,
             };
             self.frame_builder.build(
                 &mut self.fonts,

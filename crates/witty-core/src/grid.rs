@@ -5,31 +5,43 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::color::Color;
 
+/// How a cell's text is underlined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
 /// Text attributes applied to a cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attrs {
     pub bold: bool,
     pub dim: bool,
     pub italic: bool,
-    pub underline: bool,
-    /// SGR 21 / `4:2`: draw a second underline.
-    pub double_underline: bool,
+    pub underline: UnderlineStyle,
     pub blink: bool,
     pub reverse: bool,
     pub hidden: bool,
     pub strikethrough: bool,
+    /// Color of the underline, or `Color::Default` to follow the text.
+    pub underline_color: Color,
 }
 
 const DEFAULT_ATTRS: Attrs = Attrs {
     bold: false,
     dim: false,
     italic: false,
-    underline: false,
-    double_underline: false,
+    underline: UnderlineStyle::None,
     blink: false,
     reverse: false,
     hidden: false,
     strikethrough: false,
+    underline_color: Color::Default,
 };
 
 /// A single terminal cell.

@@ -1,5 +1,5 @@
 use witty_core::color::{Color, Palette, parse_color};
-use witty_core::grid::RowRef;
+use witty_core::grid::{RowRef, UnderlineStyle};
 use witty_core::term::{MouseEncoding, MouseMode, Terminal};
 
 fn text(term: &Terminal, y: usize) -> String {
@@ -410,8 +410,7 @@ fn sgr_21_is_double_underline_not_bold_reset() {
     term.advance(b"\x1b[1;21mX");
     let cell = *term.state().active_grid().cell(0, 0);
     assert!(cell.attrs.bold);
-    assert!(cell.attrs.underline);
-    assert!(cell.attrs.double_underline);
+    assert_eq!(cell.attrs.underline, UnderlineStyle::Double);
     assert!(!cell.attrs.italic);
 }
 
@@ -422,12 +421,12 @@ fn xterm_private_sequences_are_not_sgr() {
     let mut term = Terminal::new(10, 2, 100);
     term.advance(b"\x1b[>4;1mX");
     let cell = *term.state().active_grid().cell(0, 0);
-    assert!(!cell.attrs.underline);
+    assert_eq!(cell.attrs.underline, UnderlineStyle::None);
     assert!(!cell.attrs.bold);
 
     term.advance(b"\x1b[0m\x1b[4mY");
     let cell = *term.state().active_grid().cell(1, 0);
-    assert!(cell.attrs.underline);
+    assert_eq!(cell.attrs.underline, UnderlineStyle::Single);
 }
 
 #[test]
@@ -435,7 +434,7 @@ fn sgr_colon_subparameters_do_not_leak_into_other_attributes() {
     let mut term = Terminal::new(10, 2, 100);
     term.advance(b"\x1b[4:3mX");
     let cell = *term.state().active_grid().cell(0, 0);
-    assert!(cell.attrs.underline);
+    assert_eq!(cell.attrs.underline, UnderlineStyle::Curly);
     assert!(!cell.attrs.italic);
 
     term.advance(b"\x1b[0m\x1b[38:2::1:2:3mY");
@@ -991,4 +990,17 @@ fn osc7_reports_the_working_directory() {
     assert_eq!(term.state().cwd(), Some("/home/pdlayer/proj"));
     term.advance(b"\x1b]7;file:///tmp\x1b\\");
     assert_eq!(term.state().cwd(), Some("/tmp"));
+}
+
+#[test]
+fn sgr_underline_styles_and_colours() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b[4:4mA\x1b[0m\x1b[4:5mB\x1b[0m\x1b[58;5;9mC\x1b[0m\x1b[59mD");
+
+    let cell = |x: usize| *term.state().active_grid().cell(x, 0);
+    assert_eq!(cell(0).attrs.underline, UnderlineStyle::Dotted);
+    assert_eq!(cell(1).attrs.underline, UnderlineStyle::Dashed);
+    assert_eq!(cell(2).attrs.underline_color, Color::Indexed(9));
+    assert_eq!(cell(2).attrs.underline, UnderlineStyle::None);
+    assert_eq!(cell(3).attrs.underline_color, Color::Default);
 }

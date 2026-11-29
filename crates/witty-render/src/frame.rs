@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use witty_core::color::Palette;
-use witty_core::grid::Cell;
+use witty_core::color::{Color, Palette};
+use witty_core::grid::{Cell, UnderlineStyle};
 use witty_core::image::Screen;
 use witty_core::term::{CursorStyle, TerminalState};
 use witty_font::{CellMetrics, FontSet, RunCell, TextStyle};
@@ -142,6 +142,8 @@ pub struct FrameOptions<'a> {
     pub cursor_trail: Option<CursorTrail>,
     /// OSC 8 link under the pointer while it is highlighted, or 0.
     pub hover_link: u32,
+    /// Whether cells with the blink attribute are visible this phase.
+    pub blink_on: bool,
 }
 
 impl Default for FrameOptions<'_> {
@@ -156,6 +158,7 @@ impl Default for FrameOptions<'_> {
             settling: &[],
             cursor_trail: None,
             hover_link: 0,
+            blink_on: true,
         }
     }
 }
@@ -355,7 +358,7 @@ impl FrameBuilder {
                         .copied()
                         .unwrap_or(start_col);
                     let cell = row.get(col).copied().unwrap_or_default();
-                    if cell.attrs.hidden || cell.ch == ' ' {
+                    if cell.attrs.hidden || cell.ch == ' ' || (cell.attrs.blink && !opts.blink_on) {
                         continue;
                     }
                     let block =
@@ -404,31 +407,26 @@ impl FrameBuilder {
                     let cell_y = opts.padding[1] + y as f32 * metrics.height;
                     let cell_width = metrics.width * if cell.wide { 2.0 } else { 1.0 };
                     let hovered = cell.link != 0 && cell.link == opts.hover_link;
-                    if cell.attrs.underline || hovered {
-                        push_solid(
-                            &mut frame,
-                            cell_x,
-                            cell_y + metrics.baseline + metrics.underline_offset,
-                            cell_width,
-                            metrics.underline_thickness,
-                            white_uv,
-                            rgba(color),
-                        );
-                        if cell.attrs.double_underline {
-                            push_solid(
-                                &mut frame,
-                                cell_x,
-                                cell_y
-                                    + metrics.baseline
-                                    + metrics.underline_offset
-                                    + metrics.underline_thickness * 2.0,
-                                cell_width,
-                                metrics.underline_thickness,
-                                white_uv,
-                                rgba(color),
-                            );
-                        }
-                    }
+                    let style = if hovered {
+                        UnderlineStyle::Single
+                    } else {
+                        cell.attrs.underline
+                    };
+                    let underline_color = if cell.attrs.underline_color == Color::Default {
+                        color
+                    } else {
+                        palette.resolve_fg(cell.attrs.underline_color)
+                    };
+                    push_underline(
+                        &mut frame,
+                        cell_x,
+                        cell_y + metrics.baseline + metrics.underline_offset,
+                        cell_width,
+                        metrics.underline_thickness,
+                        white_uv,
+                        rgba(underline_color),
+                        style,
+                    );
                     if cell.attrs.strikethrough {
                         push_solid(
                             &mut frame,
@@ -757,6 +755,74 @@ fn cell_fg(
         return palette.background;
     }
     fg
+}
+
+/// Draw one underline in the requested style. `y` is the top of a single
+/// underline; the other styles build around it.
+#[allow(clippy::too_many_arguments)]
+fn push_underline(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    width: f32,
+    thickness: f32,
+    uv: [f32; 2],
+    color: [f32; 4],
+    style: UnderlineStyle,
+) {
+    let thickness = thickness.max(1.0);
+    match style {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => push_solid(frame, x, y, width, thickness, uv, color),
+        UnderlineStyle::Double => {
+            push_solid(frame, x, y, width, thickness, uv, color);
+            push_solid(frame, x, y + thickness * 2.0, width, thickness, uv, color);
+        }
+        UnderlineStyle::Curly => {
+            let step = (thickness * 2.0).max(2.0);
+            let mut at = 0.0;
+            let mut raised = false;
+            while at < width {
+                let offset = if raised { -thickness } else { 0.0 };
+                push_solid(
+                    frame,
+                    x + at,
+                    y + offset,
+                    step.min(width - at),
+                    thickness,
+                    uv,
+                    color,
+                );
+                at += step;
+                raised = !raised;
+            }
+        }
+        UnderlineStyle::Dotted => {
+            let step = (thickness * 3.0).max(3.0);
+            let mut at = 0.0;
+            while at < width {
+                push_solid(
+                    frame,
+                    x + at,
+                    y,
+                    thickness.min(width - at),
+                    thickness,
+                    uv,
+                    color,
+                );
+                at += step;
+            }
+        }
+        UnderlineStyle::Dashed => {
+            let step = (thickness * 4.0).max(4.0);
+            let dash = (thickness * 2.0).max(2.0);
+            let mut at = 0.0;
+            while at < width {
+                push_solid(frame, x + at, y, dash.min(width - at), thickness, uv, color);
+                at += step;
+            }
+        }
+    }
 }
 
 fn push_solid(

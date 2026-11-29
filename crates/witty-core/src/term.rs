@@ -7,7 +7,7 @@ use base64::Engine as _;
 use vte::{Params, Perform};
 
 use crate::color::{Color, Palette, parse_color};
-use crate::grid::{BLANK, Cell, Grid, GridRow, Pen, RowRef};
+use crate::grid::{BLANK, Cell, Grid, GridRow, Pen, RowRef, UnderlineStyle};
 use crate::image::{Graphics, Placement, Screen};
 use crate::kitty;
 use crate::sixel;
@@ -718,24 +718,18 @@ impl TerminalState {
                 1 => self.pen.attrs.bold = true,
                 2 => self.pen.attrs.dim = true,
                 3 => self.pen.attrs.italic = true,
-                4 => self.pen.attrs.underline = true,
+                4 => self.pen.attrs.underline = UnderlineStyle::Single,
                 5 | 6 => self.pen.attrs.blink = true,
                 7 => self.pen.attrs.reverse = true,
                 8 => self.pen.attrs.hidden = true,
                 9 => self.pen.attrs.strikethrough = true,
-                21 => {
-                    self.pen.attrs.underline = true;
-                    self.pen.attrs.double_underline = true;
-                }
+                21 => self.pen.attrs.underline = UnderlineStyle::Double,
                 22 => {
                     self.pen.attrs.bold = false;
                     self.pen.attrs.dim = false;
                 }
                 23 => self.pen.attrs.italic = false,
-                24 => {
-                    self.pen.attrs.underline = false;
-                    self.pen.attrs.double_underline = false;
-                }
+                24 => self.pen.attrs.underline = UnderlineStyle::None,
                 25 => self.pen.attrs.blink = false,
                 27 => self.pen.attrs.reverse = false,
                 28 => self.pen.attrs.hidden = false,
@@ -756,6 +750,7 @@ impl TerminalState {
                     }
                 }
                 49 => self.pen.bg = Color::Default,
+                59 => self.pen.attrs.underline_color = Color::Default,
                 90..=97 => self.pen.fg = Color::Indexed((n - 90 + 8) as u8),
                 100..=107 => self.pen.bg = Color::Indexed((n - 100 + 8) as u8),
                 _ => {}
@@ -809,14 +804,19 @@ impl TerminalState {
             }
             match group[0] {
                 4 if group.len() > 1 => {
-                    self.pen.attrs.underline = group[1] != 0;
-                    self.pen.attrs.double_underline = group[1] == 2;
+                    self.pen.attrs.underline = match group[1] {
+                        1 => UnderlineStyle::Single,
+                        2 => UnderlineStyle::Double,
+                        3 => UnderlineStyle::Curly,
+                        4 => UnderlineStyle::Dotted,
+                        5 => UnderlineStyle::Dashed,
+                        _ => UnderlineStyle::None,
+                    };
                 }
                 21 if group.len() == 1 => {
-                    self.pen.attrs.underline = true;
-                    self.pen.attrs.double_underline = true;
+                    self.pen.attrs.underline = UnderlineStyle::Double;
                 }
-                38 | 48 if group.len() > 1 => {
+                38 | 48 | 58 if group.len() > 1 => {
                     let color = match group[1] {
                         5 => group.get(2).map(|&n| Color::Indexed(n as u8)),
                         2 => {
@@ -830,14 +830,14 @@ impl TerminalState {
                         _ => None,
                     };
                     if let Some(color) = color {
-                        if group[0] == 38 {
-                            self.pen.fg = color;
-                        } else {
-                            self.pen.bg = color;
+                        match group[0] {
+                            38 => self.pen.fg = color,
+                            48 => self.pen.bg = color,
+                            _ => self.pen.attrs.underline_color = color,
                         }
                     }
                 }
-                38 | 48 => {
+                38 | 48 | 58 => {
                     // Semicolon form: `38;5;n` or `38;2;r;g;b`. Consume the
                     // following groups so their values are not read as SGR.
                     // Flatten into a small stack buffer: the longest supported
@@ -854,10 +854,10 @@ impl TerminalState {
                         }
                     }
                     if let Some((color, consumed)) = parse_extended_color(&flat[..flat_len], 0) {
-                        if group[0] == 38 {
-                            self.pen.fg = color;
-                        } else {
-                            self.pen.bg = color;
+                        match group[0] {
+                            38 => self.pen.fg = color,
+                            48 => self.pen.bg = color,
+                            _ => self.pen.attrs.underline_color = color,
                         }
                         let mut remaining = consumed;
                         i += 1;
