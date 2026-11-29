@@ -399,7 +399,7 @@ impl TerminalState {
             image: id,
             placement: 0,
             screen: self.screen(),
-            row: self.absolute_row(),
+            row: self.absolute_row() as i64,
             col: cursor.x,
             cols,
             rows,

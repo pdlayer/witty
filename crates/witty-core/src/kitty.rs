@@ -11,6 +11,10 @@ use base64::Engine as _;
 
 use crate::image::{Graphics, MAX_IMAGE_SIDE, Placement, RgbaImage, Screen};
 
+/// Base64 accepted across all chunks of one upload. This is enough for the
+/// largest image the store accepts, which needs about 90 MiB encoded.
+const MAX_UPLOAD_BYTES: usize = 96 * 1024 * 1024;
+
 /// What the terminal state looks like while a command is handled.
 pub struct Context<'a> {
     pub graphics: &'a mut Graphics,
@@ -41,19 +45,46 @@ pub fn handle(payload: &[u8], ctx: &mut Context<'_>) -> Option<Outcome> {
     let keys = Keys::parse(control);
 
     // A large upload arrives as several APC strings. The first one carries the
-    // control keys, the rest only `m`.
+    // control keys; later chunks repeat them or send only `m`.
     if keys.more {
         let upload = ctx.graphics.upload.get_or_insert_with(Default::default);
         if !upload.started {
             upload.control = String::from_utf8_lossy(control).into_owned();
             upload.started = true;
         }
+        let too_large = upload.data.len() + data.len() > MAX_UPLOAD_BYTES;
+        if too_large {
+            ctx.graphics.upload = None;
+            respond(ctx, &keys, None, Err("ENOSPC:upload too large"));
+            return None;
+        }
         upload.data.push_str(&String::from_utf8_lossy(data));
         return None;
     }
 
-    let (keys, data) = match ctx.graphics.upload.take() {
+    // A complete APC while a chunked upload is pending either finishes it or
+    // starts a different command. Only a chunk without an action of its own,
+    // or one that repeats the upload's action, continues the upload; a
+    // delete, a query or another transmit aborts it, as the protocol asks.
+    let continues = match &ctx.graphics.upload {
         Some(upload) => {
+            keys.action.is_none()
+                || without_more(&upload.control) == without_more(&String::from_utf8_lossy(control))
+        }
+        None => false,
+    };
+    let pending = if continues {
+        ctx.graphics.upload.take()
+    } else {
+        ctx.graphics.upload = None;
+        None
+    };
+    let (keys, data) = match pending {
+        Some(upload) => {
+            if upload.data.len() + data.len() > MAX_UPLOAD_BYTES {
+                respond(ctx, &keys, None, Err("ENOSPC:upload too large"));
+                return None;
+            }
             let mut payload = upload.data;
             payload.push_str(&String::from_utf8_lossy(data));
             (Keys::parse(upload.control.as_bytes()), payload)
@@ -78,6 +109,16 @@ pub fn handle(payload: &[u8], ctx: &mut Context<'_>) -> Option<Outcome> {
     }
 }
 
+/// The control keys of a chunk without `m`, so a client that repeats them on
+/// the final chunk still matches its upload.
+fn without_more(control: &str) -> String {
+    control
+        .split(',')
+        .filter(|key| !key.starts_with("m="))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn transmit(keys: &Keys, data: &str, ctx: &mut Context<'_>, display: bool) -> Option<Outcome> {
     let image = match decode(keys, data) {
         Ok(image) => image,
@@ -87,14 +128,17 @@ fn transmit(keys: &Keys, data: &str, ctx: &mut Context<'_>, display: bool) -> Op
         }
     };
     let id = keys.id.unwrap_or_else(|| ctx.graphics.new_id());
+    // Replace the pixels first: that drops the id's old number mapping, which
+    // would otherwise remove the number this command is about to register.
+    ctx.graphics.insert_image(id, image);
     if let Some(number) = keys.number {
         ctx.graphics.set_number(number, id);
     }
-    ctx.graphics.insert_image(id, image);
-    let placement = display.then(|| place(keys, id, ctx)).flatten();
-    let placement_id = placement.as_ref().map(|(id, _)| *id);
-    respond(ctx, keys, Some((id, placement_id)), Ok(()));
-    placement.map(|(_, outcome)| outcome)
+    let outcome = display.then(|| place(keys, id, ctx)).flatten();
+    // Report the client's placement id, and nothing when it did not name one.
+    let placement = keys.placement.filter(|id| *id != 0);
+    respond(ctx, keys, Some((id, placement)), Ok(()));
+    outcome
 }
 
 fn query(keys: &Keys, data: &str, ctx: &mut Context<'_>) -> Option<Outcome> {
@@ -136,14 +180,15 @@ fn put(keys: &Keys, ctx: &mut Context<'_>) -> Option<Outcome> {
         respond(ctx, keys, None, Err("ENOENT:no such image"));
         return None;
     }
-    let (placement, outcome) = place(keys, id, ctx)?;
-    respond(ctx, keys, Some((id, Some(placement))), Ok(()));
+    let outcome = place(keys, id, ctx)?;
+    let placement = keys.placement.filter(|id| *id != 0);
+    respond(ctx, keys, Some((id, placement)), Ok(()));
     Some(outcome)
 }
 
-/// Place an existing image at the cursor. Returns the placement id and the
-/// cursor movement it asks for.
-fn place(keys: &Keys, id: u64, ctx: &mut Context<'_>) -> Option<(u64, Outcome)> {
+/// Place an existing image at the cursor and return the cursor movement it
+/// asks for.
+fn place(keys: &Keys, id: u64, ctx: &mut Context<'_>) -> Option<Outcome> {
     let image = ctx.graphics.image(id)?;
     let (cell_w, cell_h) = (ctx.cell.0.max(1), ctx.cell.1.max(1));
     let source = [
@@ -186,7 +231,7 @@ fn place(keys: &Keys, id: u64, ctx: &mut Context<'_>) -> Option<(u64, Outcome)> 
         image: id,
         placement: keys.placement.unwrap_or(0),
         screen: ctx.screen,
-        row: ctx.absolute_row,
+        row: ctx.absolute_row as i64,
         col: ctx.cursor.0,
         cols,
         rows,
@@ -197,66 +242,77 @@ fn place(keys: &Keys, id: u64, ctx: &mut Context<'_>) -> Option<(u64, Outcome)> 
         exact: false,
         attached: false,
     };
-    let placement_id = ctx.graphics.add_placement(placement);
-    Some((
-        placement_id,
-        Outcome {
-            cols,
-            rows,
-            move_cursor: !keys.no_cursor_move,
-        },
-    ))
+    ctx.graphics.add_placement(placement);
+    Some(Outcome {
+        cols,
+        rows,
+        move_cursor: !keys.no_cursor_move,
+    })
 }
 
 fn delete(keys: &Keys, ctx: &mut Context<'_>) {
     let kind = keys.delete.unwrap_or('a');
-    let x = keys.src_x.max(1) as usize - 1;
-    let y = keys.src_y.max(1) as usize - 1;
+    let free = kind.is_ascii_uppercase();
+    // Row and column forms take one-based cells. Placement rows on the main
+    // screen are absolute, so a screen row has to move into history
+    // coordinates before it can be compared.
+    let base = ctx.absolute_row.saturating_sub(ctx.cursor.1) as i64;
+    let col = keys.src_x.max(1) as i64 - 1;
+    let row = base + keys.src_y.max(1) as i64 - 1;
+    let cursor = (ctx.cursor.0 as i64, ctx.absolute_row as i64);
+    let screen_rows = ctx.grid.1 as i64;
     let graphics = &mut *ctx.graphics;
-    match kind {
-        'a' | 'A' => {
-            graphics.placements.clear();
-            if kind == 'A' {
-                graphics.clear();
-            }
-        }
-        'i' | 'I' => {
-            let Some(id) = keys
-                .id
-                .or_else(|| keys.number.and_then(|n| graphics.number_id(n)))
-            else {
+    let mut ids = match kind.to_ascii_lowercase() {
+        // Only the placements visible on this screen, not the scrollback or
+        // the other screen.
+        'a' => graphics.delete_placements(ctx.screen, |p| {
+            p.row < base + screen_rows && p.row + p.rows.max(1) as i64 > base
+        }),
+        'i' => {
+            let Some(id) = keys.id else {
                 return;
             };
-            if kind == 'I' {
-                graphics.remove_image(id);
-            } else if let Some(placement) = keys.placement {
-                graphics
-                    .placements
-                    .retain(|p| !(p.image == id && p.placement == placement));
-            } else {
-                graphics.placements.retain(|p| p.image != id);
+            let placement = keys.placement.filter(|id| *id != 0);
+            graphics.delete_placements(ctx.screen, |p| {
+                p.image == id && placement.is_none_or(|want| p.placement == want)
+            })
+        }
+        'p' => graphics.delete_placements(ctx.screen, |p| overlaps(p, col, row)),
+        'c' => graphics.delete_placements(ctx.screen, |p| overlaps(p, cursor.0, cursor.1)),
+        'x' => graphics.delete_placements(ctx.screen, |p| {
+            p.col as i64 <= col && col < p.col as i64 + p.cols.max(1) as i64
+        }),
+        'y' => graphics.delete_placements(ctx.screen, |p| {
+            p.row <= row && row < p.row + p.rows.max(1) as i64
+        }),
+        'z' => graphics.delete_placements(ctx.screen, |p| p.z == keys.z),
+        _ => return,
+    };
+    if free {
+        // `d=I` frees the named image even when its last placement was
+        // already deleted by an earlier command.
+        if kind.eq_ignore_ascii_case(&'i')
+            && let Some(id) = keys.id
+        {
+            ids.push(id);
+        }
+        // The capital forms free the data of images no placement refers to
+        // any more, including references in the scrollback.
+        for id in ids {
+            if !ctx.graphics.has_placement(id) {
+                ctx.graphics.remove_image(id);
             }
         }
-        'p' | 'P' => {
-            graphics.placements.retain(|p| {
-                !(p.col <= x && x < p.col + p.cols && p.row <= y && y < p.row + p.rows)
-            });
-        }
-        'c' | 'C' => {
-            let (col, row) = ctx.cursor;
-            graphics.placements.retain(|p| {
-                !(p.col <= col && col < p.col + p.cols && p.row <= row && row < p.row + p.rows)
-            });
-        }
-        'x' | 'X' => graphics
-            .placements
-            .retain(|p| !(p.col <= x && x < p.col + p.cols)),
-        'y' | 'Y' => graphics
-            .placements
-            .retain(|p| !(p.row <= y && y < p.row + p.rows)),
-        'z' | 'Z' => graphics.placements.retain(|p| p.z != keys.z),
-        _ => {}
     }
+}
+
+fn overlaps(placement: &Placement, col: i64, row: i64) -> bool {
+    let width = placement.cols.max(1) as i64;
+    let height = placement.rows.max(1) as i64;
+    col >= placement.col as i64
+        && col < placement.col as i64 + width
+        && row >= placement.row
+        && row < placement.row + height
 }
 
 fn decode(keys: &Keys, data: &str) -> Result<RgbaImage, &'static str> {
@@ -471,12 +527,22 @@ mod tests {
         responses: &mut Vec<Vec<u8>>,
         payload: &[u8],
     ) -> Option<Outcome> {
+        run_at(graphics, responses, payload, (0, 0), 0)
+    }
+
+    fn run_at(
+        graphics: &mut Graphics,
+        responses: &mut Vec<Vec<u8>>,
+        payload: &[u8],
+        cursor: (usize, usize),
+        absolute_row: usize,
+    ) -> Option<Outcome> {
         let mut ctx = Context {
             graphics,
             responses,
             screen: Screen::Main,
-            cursor: (0, 0),
-            absolute_row: 0,
+            cursor,
+            absolute_row,
             cell: (10, 20),
             grid: (80, 24),
         };
@@ -585,5 +651,155 @@ mod tests {
         assert!(run(&mut graphics, &mut responses, b"Ga=p,i=42").is_none());
         let response = String::from_utf8(responses[0].clone()).unwrap();
         assert!(response.contains("ENOENT"), "{response:?}");
+    }
+
+    #[test]
+    fn a_client_placement_id_is_acknowledged() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(&mut graphics, &mut responses, &rgba("a=T,i=9,p=5", 2, 2));
+        let response = String::from_utf8(responses[0].clone()).unwrap();
+        assert!(response.contains(",p=5"), "{response:?}");
+        assert!(!response.contains(",p=0"), "{response:?}");
+    }
+
+    #[test]
+    fn an_unnamed_placement_is_not_reported() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(&mut graphics, &mut responses, &rgba("a=T,i=9", 2, 2));
+        let response = String::from_utf8(responses[0].clone()).unwrap();
+        assert!(!response.contains(",p="), "{response:?}");
+    }
+
+    #[test]
+    fn the_same_placement_replaces_the_first() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=9,p=5,c=1,r=1", 2, 2),
+        );
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=p,i=9,p=5,c=3,r=2", 2, 2),
+        );
+        assert_eq!(graphics.placement_count(), 1);
+        let placement = &graphics.placements[0];
+        assert_eq!((placement.cols, placement.rows), (3, 2));
+    }
+
+    #[test]
+    fn unnamed_placements_do_not_replace_each_other() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=9,c=1,r=1", 2, 2),
+        );
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=p,i=9,c=1,r=1", 2, 2),
+        );
+        assert_eq!(graphics.placement_count(), 2);
+    }
+
+    #[test]
+    fn deleting_by_cursor_uses_the_absolute_row() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        // The image sits at absolute row 10; the cursor is on screen row 3.
+        run_at(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=1,c=1,r=1", 2, 2),
+            (0, 3),
+            10,
+        );
+        assert_eq!(graphics.placement_count(), 1);
+        run_at(&mut graphics, &mut responses, b"Ga=d,d=c", (0, 3), 10);
+        assert_eq!(graphics.placement_count(), 0);
+    }
+
+    #[test]
+    fn deleting_by_position_uses_the_absolute_row() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        // Six history rows above the screen, so `y=1` is absolute row 6.
+        run_at(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=1,c=1,r=1", 2, 2),
+            (0, 0),
+            6,
+        );
+        run_at(
+            &mut graphics,
+            &mut responses,
+            b"Ga=d,d=p,x=1,y=1",
+            (0, 0),
+            6,
+        );
+        assert_eq!(graphics.placement_count(), 0);
+    }
+
+    #[test]
+    fn capital_deletes_free_the_image_data() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=1,c=1,r=1", 2, 2),
+        );
+        run(&mut graphics, &mut responses, b"Ga=d,d=x,x=1");
+        assert_eq!(graphics.placement_count(), 0);
+        assert_eq!(graphics.image_count(), 1);
+
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=1,c=1,r=1", 2, 2),
+        );
+        run(&mut graphics, &mut responses, b"Ga=d,d=X,x=1");
+        assert_eq!(graphics.image_count(), 0);
+    }
+
+    #[test]
+    fn deleting_all_images_on_screen_frees_their_data() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(
+            &mut graphics,
+            &mut responses,
+            &rgba("a=T,i=1,c=1,r=1", 2, 2),
+        );
+        run(&mut graphics, &mut responses, b"Ga=d,d=A");
+        assert_eq!(graphics.placement_count(), 0);
+        assert_eq!(graphics.image_count(), 0);
+    }
+
+    #[test]
+    fn a_delete_aborts_an_incomplete_upload() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(&mut graphics, &mut responses, b"Ga=t,i=5,m=1;AAAA");
+        assert!(graphics.upload.is_some());
+        run(&mut graphics, &mut responses, b"Ga=d,d=A");
+        assert!(graphics.upload.is_none());
+    }
+
+    #[test]
+    fn a_new_transmit_does_not_join_an_abandoned_upload() {
+        let mut graphics = Graphics::default();
+        let mut responses = Vec::new();
+        run(&mut graphics, &mut responses, b"Ga=t,i=5,m=1;AAAA");
+        run(&mut graphics, &mut responses, &rgba("a=t,i=6", 2, 2));
+        assert!(graphics.image(6).is_some());
+        assert!(graphics.image(5).is_none());
     }
 }

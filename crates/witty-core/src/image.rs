@@ -3,15 +3,20 @@
 //! Pixel data lives here; placements say where on the grid an image goes.
 //! The renderer turns each visible placement into a textured quad.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Largest image accepted in either direction, in pixels.
 ///
-/// Images are drawn from the glyph atlas, so this leaves room for its one
-/// pixel border on a 4096x4096 atlas.
-pub const MAX_IMAGE_SIDE: u32 = 4094;
+/// Images are drawn from the glyph atlas, which keeps a solid white block in
+/// its top-left corner and a one pixel border around each entry. On a
+/// 4096x4096 atlas that leaves a 4090x4090 area for an image, which must fit
+/// even when it is the first thing inserted after a reset.
+pub const MAX_IMAGE_SIDE: u32 = 4090;
 /// Pixels the store may keep before the oldest images are dropped.
 const MAX_STORED_PIXELS: usize = 32 * 1024 * 1024;
+/// Images kept even if they are tiny. The pixel cap does not account for the
+/// per-image bookkeeping, which is larger than a 1x1 image's pixels.
+const MAX_IMAGES: usize = 4096;
 /// Placements kept even if a client never deletes them.
 const MAX_PLACEMENTS: usize = 4096;
 
@@ -58,8 +63,9 @@ pub struct Placement {
     pub placement: u64,
     pub screen: Screen,
     /// Absolute history row on the main screen, screen row on the alternate
-    /// screen.
-    pub row: usize,
+    /// screen. Signed because an image taller than one row can start above
+    /// the oldest scrollback row while its bottom is still in history.
+    pub row: i64,
     pub col: usize,
     /// Size in cells; zero means the image's own pixel size.
     pub cols: usize,
@@ -81,10 +87,12 @@ pub struct Placement {
 impl Placement {
     /// Whether the placement can appear on the screen at all.
     pub fn is_visible(&self, screen: Screen, first_row: usize, rows: usize, cols: usize) -> bool {
+        let top = first_row as i64;
+        let bottom = (first_row + rows) as i64;
         self.screen == screen
             && self.col < cols
-            && self.row < first_row + rows
-            && self.row + self.rows.max(1) > first_row
+            && self.row < bottom
+            && self.row + self.rows.max(1) as i64 > top
     }
 }
 
@@ -92,7 +100,7 @@ impl Placement {
 pub struct Graphics {
     images: HashMap<u64, RgbaImage>,
     /// Insertion order, oldest first, for eviction.
-    order: Vec<u64>,
+    order: VecDeque<u64>,
     pixels: usize,
     next_id: u64,
     next_placement: u64,
@@ -124,22 +132,48 @@ impl Graphics {
         self.next_version = self.next_version.wrapping_add(1).max(1);
         image.version = self.next_version;
         self.pixels += image.width as usize * image.height as usize;
-        self.order.push(id);
         self.images.insert(id, image);
-        while self.pixels > MAX_STORED_PIXELS && self.order.len() > 1 {
-            let oldest = self.order.remove(0);
-            self.remove_image(oldest);
+        self.order.push_back(id);
+        while self.images.len() > MAX_IMAGES {
+            self.evict_oldest();
+        }
+        while self.pixels > MAX_STORED_PIXELS && self.images.len() > 1 {
+            self.evict_oldest();
         }
     }
 
     pub fn remove_image(&mut self, id: u64) {
-        if let Some(image) = self.images.remove(&id) {
-            self.pixels = self
-                .pixels
-                .saturating_sub(image.width as usize * image.height as usize);
-            self.order.retain(|&other| other != id);
+        if self.drop_image(id) {
+            if let Some(index) = self.order.iter().position(|&other| other == id) {
+                self.order.remove(index);
+            }
+        } else {
+            // The data may already be gone while a placement still refers to
+            // it; never leave such an orphan behind.
+            self.retain_placements(|placement| placement.image != id);
         }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some(id) = self.order.pop_front() {
+            if self.drop_image(id) {
+                break;
+            }
+        }
+    }
+
+    /// Drop the data, number mappings and placements of one image, leaving
+    /// `order` to the caller. Returns false when the id is unknown.
+    fn drop_image(&mut self, id: u64) -> bool {
+        let Some(image) = self.images.remove(&id) else {
+            return false;
+        };
+        self.pixels = self
+            .pixels
+            .saturating_sub(image.width as usize * image.height as usize);
+        self.numbers.retain(|_, &mut mapped| mapped != id);
         self.retain_placements(|placement| placement.image != id);
+        true
     }
 
     /// An id for a client that did not pick one.
@@ -153,9 +187,32 @@ impl Graphics {
 
     pub fn add_placement(&mut self, mut placement: Placement) -> u64 {
         if placement.placement == 0 {
-            self.next_placement = self.next_placement.wrapping_add(1).max(1);
+            // Skip ids this image already uses, so an assigned id can never
+            // replace a placement the client named itself.
+            loop {
+                self.next_placement = self.next_placement.wrapping_add(1).max(1);
+                let taken = self.placements.iter().any(|other| {
+                    other.image == placement.image && other.placement == self.next_placement
+                });
+                if !taken {
+                    break;
+                }
+            }
             placement.placement = self.next_placement;
+        } else if let Some(index) = self.placements.iter().position(|other| {
+            other.image == placement.image && other.placement == placement.placement
+        }) {
+            // The protocol makes the second placement of the same
+            // (image, placement) pair replace the first.
+            let old = std::mem::replace(&mut self.placements[index], placement);
+            match (old.attached, self.placements[index].attached) {
+                (true, false) => self.attached -= 1,
+                (false, true) => self.attached += 1,
+                _ => {}
+            }
+            return self.placements[index].placement;
         }
+        let id = placement.placement;
         if placement.attached {
             self.attached += 1;
         }
@@ -168,11 +225,11 @@ impl Graphics {
                 self.attached -= 1;
             }
         }
-        self.next_placement
+        id
     }
 
     /// Drop the placements that are no longer on the screen.
-    pub fn retain_placements(&mut self, keep: impl Fn(&Placement) -> bool) {
+    pub fn retain_placements(&mut self, keep: impl FnMut(&Placement) -> bool) {
         self.placements.retain(keep);
         self.attached = self.placements.iter().filter(|p| p.attached).count();
     }
@@ -182,13 +239,39 @@ impl Graphics {
         self.attached
     }
 
+    /// Remove the Kitty placements on one screen that `remove` matches.
+    /// Sixel placements belong to the cells they cover, so the graphics
+    /// protocol cannot delete them. Returns the affected image ids.
+    pub fn delete_placements(
+        &mut self,
+        screen: Screen,
+        remove: impl Fn(&Placement) -> bool,
+    ) -> Vec<u64> {
+        let mut images = Vec::new();
+        self.retain_placements(|placement| {
+            if placement.screen == screen && !placement.attached && remove(placement) {
+                images.push(placement.image);
+                false
+            } else {
+                true
+            }
+        });
+        images
+    }
+
+    /// Whether any placement still refers to the image.
+    pub fn has_placement(&self, image: u64) -> bool {
+        self.placements.iter().any(|p| p.image == image)
+    }
+
     /// The oldest scrollback row was dropped: images anchored to it move up.
     /// Drop the placements on screen, leaving the ones in the scrollback.
     /// `first_row` is the top row of the screen in absolute rows.
     pub fn clear_visible(&mut self, screen: Screen, first_row: usize, rows: usize) {
-        let last = first_row + rows;
+        let top = first_row as i64;
+        let bottom = (first_row + rows) as i64;
         self.retain_placements(|p| {
-            p.screen != screen || p.row + p.rows.max(1) <= first_row || p.row >= last
+            p.screen != screen || p.row + p.rows.max(1) as i64 <= top || p.row >= bottom
         });
     }
 
@@ -207,16 +290,17 @@ impl Graphics {
                 return true;
             }
             // Rows above the first visible line are in the scrollback.
-            let top = p.row.saturating_sub(base);
-            let bottom = (p.row + p.rows.max(1)).saturating_sub(base);
-            if bottom == 0 {
+            let top = p.row - base as i64;
+            let bottom = p.row + p.rows.max(1) as i64 - base as i64;
+            if bottom <= 0 {
                 return true;
             }
             let left = p.col;
             let right = left + p.cols.max(1);
-            !runs
-                .iter()
-                .any(|&(y, start, end)| y >= top && y < bottom && start < right && end > left)
+            !runs.iter().any(|&(y, start, end)| {
+                let y = y as i64;
+                y >= top && y < bottom && start < right && end > left
+            })
         });
     }
 
@@ -226,7 +310,9 @@ impl Graphics {
     }
 
     pub fn trim_history(&mut self) {
-        self.retain_placements(|p| p.screen != Screen::Main || p.row > 0);
+        // The image leaves the scrollback only when its last row does. A tall
+        // image can still be visible with its top row at or above zero.
+        self.retain_placements(|p| p.screen != Screen::Main || p.row + p.rows.max(1) as i64 > 1);
         for placement in &mut self.placements {
             if placement.screen == Screen::Main {
                 placement.row -= 1;
@@ -241,6 +327,7 @@ impl Graphics {
         self.pixels = 0;
         self.placements.clear();
         self.attached = 0;
+        self.upload = None;
     }
 
     pub fn image_count(&self) -> usize {
@@ -269,6 +356,24 @@ mod tests {
 
     fn image(width: u32, height: u32) -> RgbaImage {
         RgbaImage::new(width, height, vec![255; (width * height * 4) as usize]).unwrap()
+    }
+
+    fn placed(image: u64, placement: u64, row: i64, rows: usize) -> Placement {
+        Placement {
+            image,
+            placement,
+            screen: Screen::Main,
+            row,
+            col: 0,
+            cols: 1,
+            rows,
+            x_offset: 0,
+            y_offset: 0,
+            z: 0,
+            source: [0, 0, 2, 2],
+            exact: false,
+            attached: false,
+        }
     }
 
     #[test]
@@ -345,5 +450,53 @@ mod tests {
         });
         graphics.trim_history();
         assert_eq!(graphics.placements[0].row, 2);
+    }
+
+    #[test]
+    fn add_placement_returns_the_id_it_stored() {
+        let mut graphics = Graphics::default();
+        graphics.insert_image(1, image(2, 2));
+        assert_eq!(graphics.add_placement(placed(1, 5, 0, 1)), 5);
+    }
+
+    #[test]
+    fn placing_the_same_id_twice_replaces_it() {
+        let mut graphics = Graphics::default();
+        graphics.insert_image(1, image(2, 2));
+        graphics.add_placement(placed(1, 5, 0, 1));
+        graphics.add_placement(placed(1, 5, 3, 2));
+        assert_eq!(graphics.placement_count(), 1);
+        assert_eq!(graphics.placements[0].row, 3);
+    }
+
+    #[test]
+    fn dropping_history_keeps_a_tall_image_until_its_bottom_leaves() {
+        let mut graphics = Graphics::default();
+        graphics.insert_image(1, image(2, 2));
+        graphics.add_placement(placed(1, 1, 0, 2));
+        graphics.trim_history();
+        assert_eq!(graphics.placements[0].row, -1);
+        graphics.trim_history();
+        assert_eq!(graphics.placement_count(), 0);
+    }
+
+    #[test]
+    fn the_image_count_is_capped_even_for_tiny_images() {
+        let mut graphics = Graphics::default();
+        for id in 1..=MAX_IMAGES as u64 + 10 {
+            graphics.insert_image(id, image(1, 1));
+        }
+        assert_eq!(graphics.image_count(), MAX_IMAGES);
+        assert!(graphics.image(1).is_none());
+        assert!(graphics.image(MAX_IMAGES as u64 + 10).is_some());
+    }
+
+    #[test]
+    fn removing_an_image_prunes_its_number() {
+        let mut graphics = Graphics::default();
+        graphics.insert_image(1, image(2, 2));
+        graphics.set_number(7, 1);
+        graphics.remove_image(1);
+        assert_eq!(graphics.number_id(7), None);
     }
 }

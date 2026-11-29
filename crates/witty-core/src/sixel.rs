@@ -195,19 +195,25 @@ fn read_number(payload: &[u8], mut i: usize) -> (Option<u32>, usize) {
 }
 
 fn draw_sixel(canvas: &mut Canvas, sixel: u8, repeat: u32, x: &mut u32, y: u32, color: [u8; 4]) {
-    if !(b'?'..=b'~').contains(&sixel) {
+    if !(b'?'..=b'~').contains(&sixel) || y >= MAX_IMAGE_SIDE {
         return;
     }
     let bits = sixel - b'?';
+    // A repeat that runs past the canvas is work with no visible result, and a
+    // payload can contain any number of them.
+    let repeat = repeat.min(MAX_IMAGE_SIDE.saturating_sub(*x));
     for _ in 0..repeat {
+        if canvas.full() {
+            break;
+        }
         for bit in 0..6 {
             if bits & (1 << bit) != 0 {
                 canvas.set(*x, y + bit, color);
             }
         }
         *x += 1;
-        canvas.reach(*x, y + 6);
     }
+    canvas.reach(*x, y + 6);
 }
 
 /// A growable RGBA canvas. Unpainted pixels stay transparent.
@@ -217,6 +223,8 @@ struct Canvas {
     rows: Vec<Vec<u8>>,
     used_width: u32,
     used_height: u32,
+    /// Pixels written so far, used to bound the work a payload can ask for.
+    drawn: u32,
     /// Size announced by the raster attributes, if any.
     declared: Option<(u32, u32)>,
 }
@@ -229,6 +237,7 @@ impl Canvas {
             rows: Vec::new(),
             used_width: 0,
             used_height: 0,
+            drawn: 0,
             declared: None,
         }
     }
@@ -248,14 +257,19 @@ impl Canvas {
         self.used_height = self.used_height.max(height.min(MAX_IMAGE_SIDE));
     }
 
+    fn full(&self) -> bool {
+        self.drawn >= MAX_IMAGE_SIDE * MAX_IMAGE_SIDE
+    }
+
     fn set(&mut self, x: u32, y: u32, color: [u8; 4]) {
-        if x >= MAX_IMAGE_SIDE || y >= MAX_IMAGE_SIDE {
+        if x >= MAX_IMAGE_SIDE || y >= MAX_IMAGE_SIDE || self.full() {
             return;
         }
         self.grow(x + 1, y + 1);
         let row = &mut self.rows[y as usize];
         let offset = x as usize * 4;
         row[offset..offset + 4].copy_from_slice(&color);
+        self.drawn += 1;
         self.reach(x + 1, y + 1);
     }
 
@@ -351,5 +365,12 @@ mod tests {
     fn an_empty_payload_is_not_an_image() {
         assert!(decode(b"", &Palette::default()).is_none());
         assert!(decode(b"-$-", &Palette::default()).is_none());
+    }
+
+    #[test]
+    fn a_repeat_stops_at_the_canvas_edge() {
+        let image = decode(b"!9999~", &Palette::default()).expect("an image");
+        assert_eq!(image.width, MAX_IMAGE_SIDE);
+        assert_eq!(image.height, 6);
     }
 }

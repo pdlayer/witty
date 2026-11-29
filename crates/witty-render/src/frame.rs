@@ -625,7 +625,7 @@ impl FrameBuilder {
                         if image.width + 2 <= fonts.atlas().size
                             && image.height + 2 <= fonts.atlas().size
                         {
-                            fonts.atlas_mut().clear();
+                            fonts.clear_atlas();
                             self.image_uvs.clear();
                         }
                         continue;

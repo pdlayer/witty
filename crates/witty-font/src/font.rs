@@ -436,6 +436,13 @@ impl FontSet {
         &mut self.atlas
     }
 
+    /// Reset the atlas and drop the cached glyphs, whose UVs point into it.
+    pub fn clear_atlas(&mut self) {
+        self.atlas.clear();
+        self.glyph_cache.clear();
+        self.shape_cache.clear();
+    }
+
     /// Skip glyphs that do not fit in the atlas instead of resetting it.
     ///
     /// This is a last-resort mode for frames that cannot fit even in a fresh

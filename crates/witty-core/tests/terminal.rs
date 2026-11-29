@@ -667,7 +667,7 @@ fn a_sixel_image_that_does_not_fit_scrolls_the_screen() {
     // The content scrolled up so the whole image is on screen, with the
     // cursor on the line below it.
     let history = term.state().history_len();
-    assert_eq!(placement.row, history);
+    assert_eq!(placement.row, history as i64);
     assert_eq!(term.state().active_grid().cursor.y, 3);
 }
 
