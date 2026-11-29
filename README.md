@@ -34,6 +34,8 @@ A fast, native, GPU-based terminal emulator for Linux.
   opens it
 - Kitty keyboard protocol: disambiguated keys, release events and associated
   text
+- Shell integration: OSC 133 prompt marks, `Ctrl+Shift+Up/Down` between
+  prompts, and the OSC 7 directory in the title
 - Images from Sixel and the Kitty graphics protocol (PNG, RGB and RGBA
   payloads, chunked uploads), scrolled and clipped with the text
 - Synchronized output (`CSI ? 2026`), so full-screen apps never show a
@@ -179,12 +181,16 @@ because that is what the alias points to.
 | `Ctrl+Shift+0` | Reset the font size |
 | `Shift+PageUp` / `Shift+PageDown` | Scroll the view |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | Jump to the top / bottom |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to the previous / next prompt |
 | Mouse drag | Select text (hold `Shift` when the application tracks the mouse) |
 | Double / triple click | Select the word / line |
 | Mouse wheel | Scroll, report to the application in mouse mode, or send arrow keys to an alternate-screen app |
 
 Inside search: type to filter, `Enter` / `Shift+Enter` (or the arrow keys)
 to move between matches, `Esc` to close.
+
+Prompt jumps need the shell to emit OSC 133; witty does not install shell
+hooks yet.
 
 ## Architecture
 
