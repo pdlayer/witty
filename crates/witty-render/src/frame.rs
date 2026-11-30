@@ -27,6 +27,9 @@ const SETTLE_FADE: f32 = 0.55;
 pub const DUST_DURATION: Duration = Duration::from_millis(600);
 const DUST_PARTICLES_PER_CELL: u32 = 24;
 
+/// How long the soft bloom lasts after copying a selection.
+pub const COPY_FLASH_DURATION: Duration = Duration::from_millis(320);
+
 /// The cursor trail: a quad that starts as the cursor's old rectangle and
 /// eases into the cursor's new one.
 ///
@@ -142,6 +145,13 @@ impl Selection {
     }
 }
 
+/// A soft bloom over a selection that was just copied.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyFlash {
+    pub selection: Selection,
+    pub start: Instant,
+}
+
 /// A search result to highlight. `end` is exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Highlight {
@@ -184,6 +194,8 @@ pub struct FrameOptions<'a> {
     pub settling: &'a [Settling],
     /// Erased cells dissolving into drifting dust particles.
     pub dust: &'a [DustCell],
+    /// Soft bloom over a just-copied selection.
+    pub copy_flash: Option<CopyFlash>,
     /// The cursor trail, drawn over the cells while it catches up.
     pub cursor_trail: Option<CursorTrail>,
     /// OSC 8 link under the pointer while it is highlighted, or 0.
@@ -204,6 +216,7 @@ impl Default for FrameOptions<'_> {
             titlebar: None,
             settling: &[],
             dust: &[],
+            copy_flash: None,
             cursor_trail: None,
             hover_link: 0,
             blink_on: true,
@@ -436,6 +449,56 @@ impl FrameBuilder {
                         let (rise, alpha) = settle_style(progress);
                         gy += rise;
                         glyph_color[3] *= alpha;
+                    }
+                    // Soft per-glyph bloom when this cell was just copied.
+                    if let Some(flash) = opts.copy_flash
+                        && flash.selection.contains(visible_start + y, col)
+                    {
+                        let t =
+                            flash.start.elapsed().as_secs_f32() / COPY_FLASH_DURATION.as_secs_f32();
+                        if t < 1.0 {
+                            let ease = (1.0 - t).powi(3);
+                            let spread = 1.0 + 0.45 * (1.0 - ease);
+                            let glow = [
+                                glyph_color[0] * 0.5 + 0.5,
+                                glyph_color[1] * 0.5 + 0.5,
+                                glyph_color[2] * 0.5 + 0.5,
+                            ];
+                            let r1 = 1.3 * spread;
+                            let r2 = 2.6 * spread;
+                            let r3 = 4.0 * spread;
+                            let d2 = r2 * 0.707;
+                            let a1 = 0.11 * ease * glyph_color[3];
+                            let a2 = 0.055 * ease * glyph_color[3];
+                            let a3 = 0.025 * ease * glyph_color[3];
+                            for (ox, oy, a) in [
+                                (-r1, 0.0, a1),
+                                (r1, 0.0, a1),
+                                (0.0, -r1, a1),
+                                (0.0, r1, a1),
+                                (-d2, -d2, a2),
+                                (d2, -d2, a2),
+                                (-d2, d2, a2),
+                                (d2, d2, a2),
+                                (-r3, 0.0, a3),
+                                (r3, 0.0, a3),
+                                (0.0, -r3, a3),
+                                (0.0, r3, a3),
+                            ] {
+                                push_quad(
+                                    &mut frame,
+                                    gx + ox,
+                                    gy + oy,
+                                    glyph.glyph.width,
+                                    glyph.glyph.height,
+                                    glyph.glyph.uv,
+                                    [glow[0], glow[1], glow[2], a],
+                                );
+                            }
+                            for c in &mut glyph_color[..3] {
+                                *c += (1.0 - *c) * 0.38 * ease;
+                            }
+                        }
                     }
                     push_quad(
                         &mut frame,

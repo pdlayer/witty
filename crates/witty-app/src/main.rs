@@ -28,8 +28,9 @@ use witty_core::pty::{PtyEvent, PtySession};
 use witty_core::term::{CursorStyle, MouseEncoding, MouseMode, Terminal};
 use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
 use witty_render::{
-    CpuRenderer, CursorTrail, DustCell, Frame, FrameBuilder, FrameOptions, GpuRenderer,
-    SETTLE_DURATION, SearchBar, Selection, Settling, Titlebar, TitlebarButton,
+    COPY_FLASH_DURATION, CopyFlash, CpuRenderer, CursorTrail, DustCell, Frame, FrameBuilder,
+    FrameOptions, GpuRenderer, SETTLE_DURATION, SearchBar, Selection, Settling, Titlebar,
+    TitlebarButton,
 };
 
 use crate::config::{Config, RendererChoice};
@@ -473,6 +474,7 @@ impl ApplicationHandler<UserEvent> for App {
         let animating = state.pty_pending
             || !state.settling.is_empty()
             || !state.dust.is_empty()
+            || state.copy_flash.is_some()
             || state.trail.rendering;
         let mut wake = None;
         if animating {
@@ -696,6 +698,8 @@ struct State {
     settling: Vec<Settling>,
     /// Erased cells dissolving into dust particles.
     dust: Vec<DustCell>,
+    /// Soft bloom over a just-copied selection.
+    copy_flash: Option<CopyFlash>,
     dust_seed: u32,
     /// The echo of the key that was sent last.
     pending_echo: Option<PendingEcho>,
@@ -841,6 +845,7 @@ impl State {
             blink_on: true,
             settling: Vec::new(),
             dust: Vec::new(),
+            copy_flash: None,
             dust_seed: 1,
             pending_echo: None,
             pending_erase: None,
@@ -1313,6 +1318,12 @@ impl State {
             .retain(|settling| settling.start.elapsed() < SETTLE_DURATION);
         self.dust
             .retain(|dust| dust.start.elapsed() < dust.total_duration());
+        if self
+            .copy_flash
+            .is_some_and(|f| f.start.elapsed() >= COPY_FLASH_DURATION)
+        {
+            self.copy_flash = None;
+        }
 
         let build_started = Instant::now();
         let frame = {
@@ -1338,6 +1349,7 @@ impl State {
                 ),
                 settling: &self.settling,
                 dust: &self.dust,
+                copy_flash: self.copy_flash,
                 cursor_trail: self.trail.rendering.then_some(CursorTrail {
                     corners: self.trail.corners,
                 }),
@@ -1514,6 +1526,11 @@ impl State {
         };
         let text = selection_text(self.term.state(), selection);
         if !text.is_empty() {
+            self.copy_flash = Some(CopyFlash {
+                selection,
+                start: Instant::now(),
+            });
+            self.window.request_redraw();
             debug!(chars = text.chars().count(), "copying selection");
             self.set_clipboard(text);
         }
