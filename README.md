@@ -36,6 +36,8 @@ A fast, native, GPU-based terminal emulator for Linux.
   text
 - Shell integration: OSC 133 prompt marks, `Ctrl+Shift+Up/Down` between
   prompts, and the OSC 7 directory in the title
+- Curly, dotted and dashed underlines with their own colour, and blinking
+  text
 - Images from Sixel and the Kitty graphics protocol (PNG, RGB and RGBA
   payloads, chunked uploads), scrolled and clipped with the text
 - Synchronized output (`CSI ? 2026`), so full-screen apps never show a
