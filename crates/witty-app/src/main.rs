@@ -21,15 +21,15 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window};
+use winit::window::{CursorIcon, ResizeDirection, Window};
 
 use witty_core::grid::{Grid, RowRef};
 use witty_core::pty::{PtyEvent, PtySession};
 use witty_core::term::{CursorStyle, MouseEncoding, MouseMode, Terminal};
 use witty_font::{Atlas, DirtyRect, FontConfig, FontSet};
 use witty_render::{
-    CpuRenderer, CursorTrail, Frame, FrameBuilder, FrameOptions, GpuRenderer, SETTLE_DURATION,
-    SearchBar, Selection, Settling,
+    CpuRenderer, CursorTrail, DustCell, Frame, FrameBuilder, FrameOptions, GpuRenderer,
+    SETTLE_DURATION, SearchBar, Selection, Settling, Titlebar, TitlebarButton,
 };
 
 use crate::config::{Config, RendererChoice};
@@ -71,6 +71,24 @@ struct PendingEcho {
     ch: Option<char>,
     /// Contents of the two cells at the cursor before a control key.
     before: [char; 2],
+}
+
+/// Logical dimensions of the custom client-side titlebar.
+const TITLEBAR_HEIGHT_LOGICAL: f32 = 30.0;
+const TITLEBAR_BUTTON_WIDTH_LOGICAL: f32 = 38.0;
+const RESIZE_BORDER_LOGICAL: f32 = 6.0;
+
+/// How long an erase streak stays active between consecutive erase keys.
+const ERASE_STREAK_WINDOW: Duration = Duration::from_millis(650);
+/// Minimum erased characters (in one shot or a streak) before dust triggers.
+const ERASE_DUST_THRESHOLD: usize = 4;
+
+/// Snapshot of the cursor's row taken right before an erase key is sent.
+#[derive(Clone, Debug)]
+struct PendingErase {
+    at: Instant,
+    row: usize,
+    cells: Vec<(char, [u8; 3])>,
 }
 
 /// How often `--perf` prints a window of measurements.
@@ -450,7 +468,10 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         // Animations are paced here instead of asking for another redraw from
         // inside `redraw`, which the compositor would serve as fast as it can.
-        let animating = state.pty_pending || !state.settling.is_empty() || state.trail.rendering;
+        let animating = state.pty_pending
+            || !state.settling.is_empty()
+            || !state.dust.is_empty()
+            || state.trail.rendering;
         let mut wake = None;
         if animating {
             if now >= state.next_animation_frame {
@@ -671,12 +692,21 @@ struct State {
     title: String,
     /// Glyphs the user typed that are still settling into place.
     settling: Vec<Settling>,
+    /// Erased cells dissolving into dust particles.
+    dust: Vec<DustCell>,
+    dust_seed: u32,
     /// The echo of the key that was sent last.
     pending_echo: Option<PendingEcho>,
+    /// Row snapshot taken before an erase key was sent.
+    pending_erase: Option<PendingErase>,
+    erase_streak: usize,
+    erase_streak_at: Option<Instant>,
     /// The cursor trail, advanced once per frame.
     trail: TrailState,
     /// OSC 8 link highlighted under the pointer, or 0.
     hover_link: u32,
+    /// Hovered button in the custom CSD titlebar, if any.
+    hover_titlebar: Option<TitlebarButton>,
 }
 
 impl State {
@@ -695,11 +725,7 @@ impl State {
                 config.window.height as f64,
             ))
             .with_min_inner_size(LogicalSize::new(320.0, 200.0));
-        let attributes = if config.window.decorations {
-            attributes
-        } else {
-            attributes.with_decorations(false)
-        };
+        let attributes = attributes.with_decorations(false);
 
         let window = Arc::new(event_loop.create_window(attributes)?);
         window.set_ime_allowed(true);
@@ -708,7 +734,12 @@ impl State {
         let scale = window.scale_factor() as f32;
         let fonts = build_fonts(&config, scale)?;
         let padding = config.window.padding as f32 * scale;
-        let (cols, rows) = compute_grid(window.inner_size(), &fonts, padding);
+        let top_inset = if config.window.decorations {
+            TITLEBAR_HEIGHT_LOGICAL * scale
+        } else {
+            0.0
+        };
+        let (cols, rows) = compute_grid(window.inner_size(), &fonts, padding, top_inset);
 
         let mut term = Terminal::new(cols, rows, config.scrollback);
         term.state_mut().palette = config.palette();
@@ -805,9 +836,15 @@ impl State {
             focused: true,
             blink_on: true,
             settling: Vec::new(),
+            dust: Vec::new(),
+            dust_seed: 1,
             pending_echo: None,
+            pending_erase: None,
+            erase_streak: 0,
+            erase_streak_at: None,
             trail: TrailState::new(Instant::now()),
             hover_link: 0,
+            hover_titlebar: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
             next_animation_frame: Instant::now(),
             sync_started_at: None,
@@ -841,7 +878,7 @@ impl State {
         let cell_height = metrics.height.round().max(1.0) as u32;
         self.term.state_mut().set_cell_size(cell_width, cell_height);
 
-        let (cols, rows) = compute_grid(size, &self.fonts, self.padding);
+        let (cols, rows) = compute_grid(size, &self.fonts, self.padding, self.titlebar_height());
         if cols != self.cols() || rows != self.rows() {
             self.term.resize(cols, rows);
             self.trail.reset();
@@ -931,6 +968,7 @@ impl State {
 
         if received {
             self.collect_echo();
+            self.collect_erase();
             trace!(
                 bytes,
                 events,
@@ -1030,6 +1068,111 @@ impl State {
         self.pending_echo = None;
         for (col, ch) in landed {
             self.push_settling(pending.row, col, ch);
+        }
+    }
+
+    /// Snapshot the cursor's row when an erase key is pressed on the main
+    /// screen so we can detect which characters disappeared.
+    fn erase_for(&self, event: &KeyEvent, modifiers: ModifiersState) -> Option<PendingErase> {
+        let state = self.term.state();
+        if state.alt_active || state.scroll_offset != 0 || modifiers.super_key() {
+            return None;
+        }
+        let is_erase = match &event.logical_key {
+            Key::Named(NamedKey::Backspace | NamedKey::Delete) => true,
+            Key::Character(s) if modifiers.control_key() && !modifiers.alt_key() => {
+                matches!(s.as_str(), "w" | "W" | "u" | "U" | "k" | "K" | "h" | "H")
+            }
+            Key::Character(s) if modifiers.alt_key() && !modifiers.control_key() => {
+                matches!(s.as_str(), "d" | "D")
+            }
+            _ => false,
+        };
+        if !is_erase {
+            return None;
+        }
+        let grid = state.active_grid();
+        let row = grid.cursor.y.min(grid.rows.saturating_sub(1));
+        let palette = &state.palette;
+        let cells = (0..grid.cols)
+            .map(|col| {
+                let cell = grid.cell(col, row);
+                (cell.ch, palette.resolve_fg(cell.fg))
+            })
+            .collect();
+        Some(PendingErase {
+            at: Instant::now(),
+            row,
+            cells,
+        })
+    }
+
+    /// Turn erased characters into drifting dust once the user erases enough
+    /// text in one shot or in a rapid streak.
+    fn collect_erase(&mut self) {
+        let Some(ref pending) = self.pending_erase else {
+            return;
+        };
+        if pending.at.elapsed() > ECHO_TIMEOUT {
+            self.pending_erase = None;
+            return;
+        }
+        let state = self.term.state();
+        if state.alt_active || state.scroll_offset != 0 {
+            return;
+        }
+        let grid = state.active_grid();
+        if pending.row >= grid.rows {
+            self.pending_erase = None;
+            return;
+        }
+        let erased: Vec<(usize, [u8; 3])> = pending
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(col, &(before_ch, color))| {
+                if before_ch == ' ' || before_ch == '\0' || col >= grid.cols {
+                    return None;
+                }
+                let after_ch = grid.cell(col, pending.row).ch;
+                (after_ch == ' ' || after_ch == '\0').then_some((col, color))
+            })
+            .collect();
+        if erased.is_empty() {
+            return;
+        }
+        let row = pending.row;
+        self.pending_erase = None;
+
+        let now = Instant::now();
+        if self
+            .erase_streak_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= ERASE_STREAK_WINDOW)
+        {
+            self.erase_streak += erased.len();
+        } else {
+            self.erase_streak = erased.len();
+        }
+        self.erase_streak_at = Some(now);
+
+        if self.erase_streak >= ERASE_DUST_THRESHOLD {
+            let bulk = erased.len() > 1;
+            for (idx, (col, color)) in erased.into_iter().rev().enumerate() {
+                self.dust_seed = self.dust_seed.wrapping_add(1);
+                let delay = if bulk {
+                    Duration::from_millis((idx as u64 * 14).min(180))
+                } else {
+                    Duration::ZERO
+                };
+                self.dust.push(DustCell {
+                    row,
+                    col,
+                    color,
+                    start: now,
+                    delay,
+                    seed: self.dust_seed,
+                });
+            }
         }
     }
 
@@ -1163,12 +1306,16 @@ impl State {
         self.update_cursor_trail();
         self.settling
             .retain(|settling| settling.start.elapsed() < SETTLE_DURATION);
+        self.dust
+            .retain(|dust| dust.start.elapsed() < dust.total_duration());
 
         let build_started = Instant::now();
         let frame = {
             let bar_text = self.search.bar_text();
+            let titlebar_h = self.titlebar_height();
+            let titlebar_bw = self.titlebar_button_width();
             let opts = FrameOptions {
-                padding: [self.padding, self.padding],
+                padding: [self.padding, self.padding + titlebar_h],
                 cursor_visible: self.focused && self.blink_on,
                 selection: self.selection,
                 highlights: &self.search.matches,
@@ -1176,7 +1323,16 @@ impl State {
                 search: self.search.active.then_some(SearchBar {
                     text: bar_text.as_str(),
                 }),
+                titlebar: self.config.window.decorations.then_some(Titlebar {
+                        title: self.title.as_str(),
+                        height: titlebar_h,
+                        button_width: titlebar_bw,
+                        focused: self.focused,
+                        hovered: self.hover_titlebar,
+                    },
+                ),
                 settling: &self.settling,
+                dust: &self.dust,
                 cursor_trail: self.trail.rendering.then_some(CursorTrail {
                     corners: self.trail.corners,
                 }),
@@ -1260,7 +1416,7 @@ impl State {
         let metrics = self.fonts.metrics();
         let area = (
             (self.padding + col as f32 * metrics.width) as f64,
-            (self.padding + row as f32 * metrics.height) as f64,
+            (self.padding + self.titlebar_height() + row as f32 * metrics.height) as f64,
             metrics.width.max(1.0) as u32,
             metrics.height.max(1.0) as u32,
         );
@@ -1537,6 +1693,7 @@ impl State {
                 // character (or caret notation for a control key) at the
                 // cursor, and those glyphs animate once they land there.
                 self.pending_echo = self.echo_for(&event, modifiers);
+                self.pending_erase = self.erase_for(&event, modifiers);
                 self.key_sent_at = self.pending_echo.map(|pending| pending.at);
                 self.key_answered = false;
             }
@@ -1587,10 +1744,66 @@ impl State {
         self.window.request_redraw();
     }
 
+    fn titlebar_height(&self) -> f32 {
+        if self.config.window.decorations {
+            TITLEBAR_HEIGHT_LOGICAL * self.window.scale_factor() as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn titlebar_button_width(&self) -> f32 {
+        TITLEBAR_BUTTON_WIDTH_LOGICAL * self.window.scale_factor() as f32
+    }
+
+    fn titlebar_button_at(&self, position: PhysicalPosition<f64>) -> Option<TitlebarButton> {
+        let h = self.titlebar_height() as f64;
+        if h <= 0.0 || position.y < 0.0 || position.y >= h {
+            return None;
+        }
+        let w = self.window.inner_size().width as f64;
+        let bw = self.titlebar_button_width() as f64;
+        if position.x >= w - bw && position.x <= w {
+            Some(TitlebarButton::Close)
+        } else if position.x >= w - bw * 2.0 && position.x < w - bw {
+            Some(TitlebarButton::Maximize)
+        } else if position.x >= w - bw * 3.0 && position.x < w - bw * 2.0 {
+            Some(TitlebarButton::Minimize)
+        } else {
+            None
+        }
+    }
+
+    fn resize_direction_at(&self, position: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+        if !self.config.window.decorations || self.window.is_maximized() {
+            return None;
+        }
+        let border = (RESIZE_BORDER_LOGICAL * self.window.scale_factor() as f32) as f64;
+        let size = self.window.inner_size();
+        let w = size.width as f64;
+        let h = size.height as f64;
+        let left = position.x < border;
+        let right = position.x >= w - border;
+        let top = position.y < border;
+        let bottom = position.y >= h - border;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(ResizeDirection::West),
+            (_, true, _, _) => Some(ResizeDirection::East),
+            (_, _, true, _) => Some(ResizeDirection::North),
+            (_, _, _, true) => Some(ResizeDirection::South),
+            _ => None,
+        }
+    }
+
     fn screen_cell(&self, position: PhysicalPosition<f64>) -> (usize, usize) {
         let metrics = self.fonts.metrics();
         let col = ((position.x as f32 - self.padding) / metrics.width).floor();
-        let row = ((position.y as f32 - self.padding) / metrics.height).floor();
+        let row =
+            ((position.y as f32 - self.padding - self.titlebar_height()) / metrics.height).floor();
         let col = (col.max(0.0) as usize).min(self.cols().saturating_sub(1));
         let row = (row.max(0.0) as usize).min(self.rows().saturating_sub(1));
         (col, row)
@@ -1605,7 +1818,7 @@ impl State {
     /// words or whole lines depending on how the drag started.
     fn drag_select(&mut self, position: PhysicalPosition<f64>) {
         let height = self.window.inner_size().height as f32;
-        let top = self.padding;
+        let top = self.padding + self.titlebar_height();
         let bottom = (height - self.padding).max(top + 1.0);
         self.drag_scroll = if position.y < top as f64 {
             1
@@ -1690,6 +1903,32 @@ impl State {
 
     fn cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         debug!(x = position.x, y = position.y, "cursor moved");
+        let prev_tb = self.hover_titlebar;
+        self.hover_titlebar = self.titlebar_button_at(position);
+        if self.hover_titlebar != prev_tb {
+            self.window.request_redraw();
+        }
+        if !self.selecting {
+            if let Some(dir) = self.resize_direction_at(position) {
+                let icon = match dir {
+                    ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+                    ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+                    ResizeDirection::NorthEast | ResizeDirection::SouthWest => {
+                        CursorIcon::NeswResize
+                    }
+                    ResizeDirection::NorthWest | ResizeDirection::SouthEast => {
+                        CursorIcon::NwseResize
+                    }
+                };
+                self.window.set_cursor(icon);
+            } else if position.y < self.titlebar_height() as f64 {
+                self.window.set_cursor(if self.hover_titlebar.is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                });
+            }
+        }
         self.mouse_pos = position;
         self.update_hover();
 
@@ -1759,6 +1998,29 @@ impl State {
             _ => return,
         };
         self.mouse_button_down = if pressed { Some(code) } else { None };
+
+        if pressed && button == MouseButton::Left {
+            if let Some(dir) = self.resize_direction_at(self.mouse_pos) {
+                let _ = self.window.drag_resize_window(dir);
+                return;
+            }
+            if self.mouse_pos.y < self.titlebar_height() as f64 {
+                match self.titlebar_button_at(self.mouse_pos) {
+                    Some(TitlebarButton::Minimize) => self.window.set_minimized(true),
+                    Some(TitlebarButton::Maximize) => {
+                        self.window.set_maximized(!self.window.is_maximized());
+                    }
+                    Some(TitlebarButton::Close) => {
+                        self.exit_requested = true;
+                        self.window.request_redraw();
+                    }
+                    None => {
+                        let _ = self.window.drag_window();
+                    }
+                }
+                return;
+            }
+        }
 
         // Ctrl+click opens a link even when the program tracks the mouse.
         if pressed
@@ -1927,10 +2189,15 @@ fn build_fonts(config: &Config, scale: f32) -> Result<FontSet> {
     .map_err(|error| anyhow!("failed to load fonts: {error}"))
 }
 
-fn compute_grid(size: PhysicalSize<u32>, fonts: &FontSet, padding: f32) -> (usize, usize) {
+fn compute_grid(
+    size: PhysicalSize<u32>,
+    fonts: &FontSet,
+    padding: f32,
+    top_inset: f32,
+) -> (usize, usize) {
     let metrics = fonts.metrics();
     let width = (size.width as f32 - padding * 2.0).max(metrics.width.max(1.0));
-    let height = (size.height as f32 - padding * 2.0).max(metrics.height.max(1.0));
+    let height = (size.height as f32 - padding * 2.0 - top_inset).max(metrics.height.max(1.0));
     let cols = (width / metrics.width.max(1.0)).floor().max(1.0) as usize;
     let rows = (height / metrics.height.max(1.0)).floor().max(1.0) as usize;
     (cols, rows)

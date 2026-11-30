@@ -23,6 +23,10 @@ const SETTLE_RISE: f32 = 1.0;
 /// How transparent a settling glyph is when it first appears.
 const SETTLE_FADE: f32 = 0.55;
 
+/// How long an erased cell's dust particles drift before vanishing.
+pub const DUST_DURATION: Duration = Duration::from_millis(600);
+const DUST_PARTICLES_PER_CELL: u32 = 24;
+
 /// The cursor trail: a quad that starts as the cursor's old rectangle and
 /// eases into the cursor's new one.
 ///
@@ -53,6 +57,28 @@ pub struct Settling {
     /// the animation would land on unrelated output.
     pub ch: char,
     pub start: Instant,
+}
+
+/// An erased cell dissolving into drifting dust particles.
+#[derive(Clone, Copy, Debug)]
+pub struct DustCell {
+    /// Row in the visible grid.
+    pub row: usize,
+    /// Column in the visible grid.
+    pub col: usize,
+    /// Resolved foreground RGB of the erased glyph.
+    pub color: [u8; 3],
+    pub start: Instant,
+    /// Stagger before this cell starts dissolving (used for bulk erases).
+    pub delay: Duration,
+    /// Deterministic seed for particle positions and velocities.
+    pub seed: u32,
+}
+
+impl DustCell {
+    pub fn total_duration(&self) -> Duration {
+        self.delay + DUST_DURATION
+    }
 }
 
 /// Downward offset in pixels and opacity for a glyph that is settling.
@@ -129,6 +155,23 @@ pub struct SearchBar<'a> {
     pub text: &'a str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitlebarButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+pub struct Titlebar<'a> {
+    pub title: &'a str,
+    /// Height in physical pixels.
+    pub height: f32,
+    /// Width of each control button in physical pixels.
+    pub button_width: f32,
+    pub focused: bool,
+    pub hovered: Option<TitlebarButton>,
+}
+
 pub struct FrameOptions<'a> {
     pub padding: [f32; 2],
     /// Cursor should be drawn (window focused and blink phase is on).
@@ -137,7 +180,10 @@ pub struct FrameOptions<'a> {
     pub highlights: &'a [Highlight],
     pub preedit: Option<&'a str>,
     pub search: Option<SearchBar<'a>>,
+    pub titlebar: Option<Titlebar<'a>>,
     pub settling: &'a [Settling],
+    /// Erased cells dissolving into drifting dust particles.
+    pub dust: &'a [DustCell],
     /// The cursor trail, drawn over the cells while it catches up.
     pub cursor_trail: Option<CursorTrail>,
     /// OSC 8 link under the pointer while it is highlighted, or 0.
@@ -155,7 +201,9 @@ impl Default for FrameOptions<'_> {
             highlights: &[],
             preedit: None,
             search: None,
+            titlebar: None,
             settling: &[],
+            dust: &[],
             cursor_trail: None,
             hover_link: 0,
             blink_on: true,
@@ -171,6 +219,9 @@ pub struct FrameBuilder {
     /// Atlas coordinates of each image, keyed by image id, with the atlas
     /// reset count and image version they belong to.
     image_uvs: HashMap<u64, ImageTexture>,
+    /// Cached atlas UVs for the Minimize, Maximize, Close icons, paired with
+    /// the atlas reset count and rasterized pixel size they belong to.
+    titlebar_icons: Option<(u64, u32, [[f32; 4]; 3])>,
 }
 
 #[derive(Clone, Copy)]
@@ -519,6 +570,142 @@ impl FrameBuilder {
             );
         }
 
+        // Custom client-side titlebar, drawn before dust so particles can drift
+        // right over the window chrome.
+        if let Some(ref tb) = opts.titlebar
+            && tb.height > 0.0
+        {
+            let w = width as f32;
+            let h = tb.height;
+            let bg = palette.background;
+            let lift: i16 = if tb.focused { 12 } else { 6 };
+            let bar_bg = [
+                (bg[0] as i16 + lift).clamp(0, 255) as u8,
+                (bg[1] as i16 + lift).clamp(0, 255) as u8,
+                (bg[2] as i16 + lift).clamp(0, 255) as u8,
+            ];
+            let border = [
+                (bg[0] as i16 + 26).clamp(0, 255) as u8,
+                (bg[1] as i16 + 26).clamp(0, 255) as u8,
+                (bg[2] as i16 + 26).clamp(0, 255) as u8,
+            ];
+            push_solid(&mut frame, 0.0, 0.0, w, h, white_uv, rgba(bar_bg));
+            push_solid(&mut frame, 0.0, (h - 1.0).max(0.0), w, 1.0, white_uv, rgba(border));
+
+            let fg = rgba(palette.foreground);
+            let fg_alpha = if tb.focused { 0.9 } else { 0.5 };
+            let text_color = [fg[0], fg[1], fg[2], fg_alpha];
+
+            // Three control buttons on the right: Minimize, Maximize, Close.
+            let bw = tb.button_width;
+            let buttons = [
+                (TitlebarButton::Minimize, w - bw * 3.0),
+                (TitlebarButton::Maximize, w - bw * 2.0),
+                (TitlebarButton::Close, w - bw),
+            ];
+            let icon_draw = (h * 0.56).round().clamp(12.0, 24.0);
+            let icon_uvs = self.ensure_titlebar_icons(fonts, icon_draw as u32);
+            for (idx, (kind, bx)) in buttons.into_iter().enumerate() {
+                if tb.hovered == Some(kind) {
+                    let hover_bg = if kind == TitlebarButton::Close {
+                        [0.77, 0.17, 0.11, 0.9]
+                    } else {
+                        [1.0, 1.0, 1.0, 0.12]
+                    };
+                    push_solid(&mut frame, bx, 0.0, bw, h - 1.0, white_uv, hover_bg);
+                }
+                let icon_color = if tb.hovered == Some(TitlebarButton::Close)
+                    && kind == TitlebarButton::Close
+                {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    text_color
+                };
+                if let Some(uvs) = icon_uvs {
+                    let ix = bx + (bw - icon_draw) * 0.5;
+                    let iy = (h - icon_draw) * 0.5;
+                    push_quad(&mut frame, ix, iy, icon_draw, icon_draw, uvs[idx], icon_color);
+                }
+            }
+
+            // Title text on the left, clipped before the buttons.
+            let max_title_x = (w - bw * 3.0 - 8.0).max(0.0);
+            let mut tx = opts.padding[0].max(10.0);
+            let ty = (h - metrics.height) * 0.5 + metrics.baseline;
+            let style = TextStyle::default();
+            for ch in tb.title.chars() {
+                if tx + metrics.width > max_title_x {
+                    break;
+                }
+                if let Some(glyph) = fonts.glyph(ch, style) {
+                    push_quad(
+                        &mut frame,
+                        tx + glyph.left,
+                        ty - glyph.top,
+                        glyph.width,
+                        glyph.height,
+                        glyph.uv,
+                        text_color,
+                    );
+                }
+                tx += metrics.width;
+            }
+        }
+
+        // Dust particles from erased text, drifting away in the breeze.
+        for cell in opts.dust {
+            let elapsed = cell.start.elapsed();
+            if elapsed < cell.delay {
+                continue;
+            }
+            let age = (elapsed - cell.delay).as_secs_f32();
+            let t = age / DUST_DURATION.as_secs_f32();
+            if t >= 1.0 {
+                continue;
+            }
+            let cell_x = opts.padding[0] + cell.col as f32 * metrics.width;
+            let cell_y = opts.padding[1] + cell.row as f32 * metrics.height;
+            let base_color = rgba(cell.color);
+            for i in 0..DUST_PARTICLES_PER_CELL {
+                let h = dust_hash(cell.seed ^ i.wrapping_mul(0x9e37_79b9));
+                let rx = (h & 0xff) as f32 / 255.0;
+                let ry = ((h >> 8) & 0xff) as f32 / 255.0;
+                let rvx = ((h >> 16) & 0xff) as f32 / 255.0;
+                let rvy = ((h >> 24) & 0xff) as f32 / 255.0;
+                let h2 = dust_hash(h ^ 0x85eb_ca6b);
+                let rl = (h2 & 0xff) as f32 / 255.0;
+                let rw = ((h2 >> 8) & 0xff) as f32 / 255.0;
+                let rs = ((h2 >> 16) & 0xff) as f32 / 255.0;
+
+                let life = 0.6 + rl * 0.4;
+                let pt = t / life;
+                if pt >= 1.0 {
+                    continue;
+                }
+                let x0 = cell_x + (0.08 + rx * 0.84) * metrics.width;
+                let y0 = cell_y + (0.14 + ry * 0.72) * metrics.height;
+                let drift = pt * (0.35 + 0.65 * pt);
+                let vx = 14.0 + rvx * 34.0;
+                let vy = -(10.0 + rvy * 26.0);
+                let wobble = (age * (6.0 + rw * 6.0) + rx * 6.28).sin() * 2.2 * pt;
+                let size = (1.2 + rs * 1.4) * (1.0 - 0.5 * pt);
+                let max_x = (width as f32 - size).max(0.0);
+                let max_y = (height as f32 - size).max(0.0);
+                let px = (x0 + vx * drift + wobble).clamp(0.0, max_x);
+                let py = (y0 + vy * drift).clamp(0.0, max_y);
+                let alpha = (1.0 - pt).powi(2) * 0.9;
+                push_solid(
+                    &mut frame,
+                    px,
+                    py,
+                    size,
+                    size,
+                    white_uv,
+                    [base_color[0], base_color[1], base_color[2], alpha],
+                );
+            }
+        }
+
         // Search bar at the bottom of the window.
         if let Some(ref bar) = opts.search {
             let bar_height = metrics.height;
@@ -555,6 +742,33 @@ impl FrameBuilder {
 
         frame
     }
+
+    fn ensure_titlebar_icons(&mut self, fonts: &mut FontSet, size: u32) -> Option<[[f32; 4]; 3]> {
+        let resets = fonts.atlas().reset_count();
+        if let Some((cached_resets, cached_size, uvs)) = self.titlebar_icons
+            && cached_resets == resets
+            && cached_size == size
+        {
+            return Some(uvs);
+        }
+        let masks = crate::icons::rasterize_titlebar_icons(size);
+        let atlas = fonts.atlas_mut();
+        let min_uv = atlas.insert_mask(masks.size, masks.size, &masks.minimize)?;
+        let max_uv = atlas.insert_mask(masks.size, masks.size, &masks.maximize)?;
+        let close_uv = atlas.insert_mask(masks.size, masks.size, &masks.close)?;
+        let uvs = [min_uv, max_uv, close_uv];
+        self.titlebar_icons = Some((resets, size, uvs));
+        Some(uvs)
+    }
+}
+
+fn dust_hash(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
 }
 
 /// `row_hl` contains only the highlights for the current row.
