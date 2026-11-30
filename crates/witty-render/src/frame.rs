@@ -220,8 +220,8 @@ pub struct FrameBuilder {
     /// reset count and image version they belong to.
     image_uvs: HashMap<u64, ImageTexture>,
     /// Cached atlas UVs for the Minimize, Maximize, Close icons, paired with
-    /// the atlas reset count and rasterized pixel size they belong to.
-    titlebar_icons: Option<(u64, u32, [[f32; 4]; 3])>,
+    /// the atlas reset count they belong to.
+    titlebar_icons: Option<(u64, [[f32; 4]; 3])>,
 }
 
 #[derive(Clone, Copy)]
@@ -604,7 +604,7 @@ impl FrameBuilder {
                 (TitlebarButton::Close, w - bw),
             ];
             let icon_draw = (h * 0.56).round().clamp(12.0, 24.0);
-            let icon_uvs = self.ensure_titlebar_icons(fonts, icon_draw as u32);
+            let icon_uvs = self.ensure_titlebar_icons(fonts);
             for (idx, (kind, bx)) in buttons.into_iter().enumerate() {
                 if tb.hovered == Some(kind) {
                     let hover_bg = if kind == TitlebarButton::Close {
@@ -743,21 +743,20 @@ impl FrameBuilder {
         frame
     }
 
-    fn ensure_titlebar_icons(&mut self, fonts: &mut FontSet, size: u32) -> Option<[[f32; 4]; 3]> {
+    fn ensure_titlebar_icons(&mut self, fonts: &mut FontSet) -> Option<[[f32; 4]; 3]> {
         let resets = fonts.atlas().reset_count();
-        if let Some((cached_resets, cached_size, uvs)) = self.titlebar_icons
+        if let Some((cached_resets, uvs)) = self.titlebar_icons
             && cached_resets == resets
-            && cached_size == size
         {
             return Some(uvs);
         }
-        let masks = crate::icons::rasterize_titlebar_icons(size);
+        let [min, max, close] = crate::icons::load_titlebar_icons()?;
         let atlas = fonts.atlas_mut();
-        let min_uv = atlas.insert_mask(masks.size, masks.size, &masks.minimize)?;
-        let max_uv = atlas.insert_mask(masks.size, masks.size, &masks.maximize)?;
-        let close_uv = atlas.insert_mask(masks.size, masks.size, &masks.close)?;
+        let min_uv = atlas.insert_mask(min.width, min.height, &min.alpha)?;
+        let max_uv = atlas.insert_mask(max.width, max.height, &max.alpha)?;
+        let close_uv = atlas.insert_mask(close.width, close.height, &close.alpha)?;
         let uvs = [min_uv, max_uv, close_uv];
-        self.titlebar_icons = Some((resets, size, uvs));
+        self.titlebar_icons = Some((resets, uvs));
         Some(uvs)
     }
 }
