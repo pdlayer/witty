@@ -77,6 +77,7 @@ struct PendingEcho {
 const TITLEBAR_HEIGHT_LOGICAL: f32 = 30.0;
 const TITLEBAR_BUTTON_WIDTH_LOGICAL: f32 = 38.0;
 const RESIZE_BORDER_LOGICAL: f32 = 6.0;
+const TITLEBAR_DBLCLICK: Duration = Duration::from_millis(400);
 
 /// How long an erase streak stays active between consecutive erase keys.
 const ERASE_STREAK_WINDOW: Duration = Duration::from_millis(650);
@@ -389,6 +390,7 @@ impl ApplicationHandler<UserEvent> for App {
                 state.update_hover();
             }
             WindowEvent::CursorMoved { position, .. } => state.cursor_moved(position),
+            WindowEvent::CursorLeft { .. } => state.cursor_left(),
             WindowEvent::MouseInput {
                 state: element,
                 button,
@@ -707,6 +709,8 @@ struct State {
     hover_link: u32,
     /// Hovered button in the custom CSD titlebar, if any.
     hover_titlebar: Option<TitlebarButton>,
+    /// Last click on the empty titlebar area, for double-click maximize.
+    last_titlebar_click: Option<Instant>,
 }
 
 impl State {
@@ -845,6 +849,7 @@ impl State {
             trail: TrailState::new(Instant::now()),
             hover_link: 0,
             hover_titlebar: None,
+            last_titlebar_click: None,
             next_blink: Instant::now() + BLINK_INTERVAL,
             next_animation_frame: Instant::now(),
             sync_started_at: None,
@@ -1323,7 +1328,7 @@ impl State {
                 search: self.search.active.then_some(SearchBar {
                     text: bar_text.as_str(),
                 }),
-                titlebar: self.config.window.decorations.then_some(Titlebar {
+                titlebar: (titlebar_h > 0.0).then_some(Titlebar {
                         title: self.title.as_str(),
                         height: titlebar_h,
                         button_width: titlebar_bw,
@@ -1745,7 +1750,7 @@ impl State {
     }
 
     fn titlebar_height(&self) -> f32 {
-        if self.config.window.decorations {
+        if self.config.window.decorations && self.window.fullscreen().is_none() {
             TITLEBAR_HEIGHT_LOGICAL * self.window.scale_factor() as f32
         } else {
             0.0
@@ -1775,7 +1780,10 @@ impl State {
     }
 
     fn resize_direction_at(&self, position: PhysicalPosition<f64>) -> Option<ResizeDirection> {
-        if !self.config.window.decorations || self.window.is_maximized() {
+        if !self.config.window.decorations
+            || self.window.is_maximized()
+            || self.window.fullscreen().is_some()
+        {
             return None;
         }
         let border = (RESIZE_BORDER_LOGICAL * self.window.scale_factor() as f32) as f64;
@@ -1927,6 +1935,12 @@ impl State {
                 } else {
                     CursorIcon::Default
                 });
+            } else {
+                self.window.set_cursor(if self.hover_link != 0 {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Text
+                });
             }
         }
         self.mouse_pos = position;
@@ -1988,6 +2002,15 @@ impl State {
         }
     }
 
+    fn cursor_left(&mut self) {
+        let changed = self.hover_titlebar.take().is_some() || self.hover_link != 0;
+        self.hover_link = 0;
+        self.window.set_cursor(CursorIcon::Text);
+        if changed {
+            self.window.request_redraw();
+        }
+    }
+
     fn mouse_button(&mut self, element: ElementState, button: MouseButton) {
         debug!(?element, ?button, "mouse button");
         let pressed = element == ElementState::Pressed;
@@ -1998,6 +2021,12 @@ impl State {
             _ => return,
         };
         self.mouse_button_down = if pressed { Some(code) } else { None };
+
+        if pressed && button == MouseButton::Right && self.mouse_pos.y < self.titlebar_height() as f64
+        {
+            self.window.show_window_menu(self.mouse_pos);
+            return;
+        }
 
         if pressed && button == MouseButton::Left {
             if let Some(dir) = self.resize_direction_at(self.mouse_pos) {
@@ -2015,7 +2044,17 @@ impl State {
                         self.window.request_redraw();
                     }
                     None => {
-                        let _ = self.window.drag_window();
+                        let now = Instant::now();
+                        if self
+                            .last_titlebar_click
+                            .is_some_and(|t| now.saturating_duration_since(t) <= TITLEBAR_DBLCLICK)
+                        {
+                            self.last_titlebar_click = None;
+                            self.window.set_maximized(!self.window.is_maximized());
+                        } else {
+                            self.last_titlebar_click = Some(now);
+                            let _ = self.window.drag_window();
+                        }
                     }
                 }
                 return;
