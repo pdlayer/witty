@@ -1,5 +1,7 @@
 //! Window control icons decoded from bundled PNG assets using the existing `png` crate.
 
+use std::sync::OnceLock;
+
 const MINIMIZE_PNG: &[u8] = include_bytes!("../assets/icons/minimize.png");
 const MAXIMIZE_PNG: &[u8] = include_bytes!("../assets/icons/maximize.png");
 const CLOSE_PNG: &[u8] = include_bytes!("../assets/icons/close.png");
@@ -10,12 +12,17 @@ pub struct IconMask {
     pub alpha: Vec<u8>,
 }
 
-pub fn load_titlebar_icons() -> Option<[IconMask; 3]> {
-    Some([
-        decode_alpha(MINIMIZE_PNG)?,
-        decode_alpha(MAXIMIZE_PNG)?,
-        decode_alpha(CLOSE_PNG)?,
-    ])
+pub fn load_titlebar_icons() -> Option<&'static [IconMask; 3]> {
+    static CACHE: OnceLock<Option<[IconMask; 3]>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            Some([
+                decode_alpha(MINIMIZE_PNG)?,
+                decode_alpha(MAXIMIZE_PNG)?,
+                decode_alpha(CLOSE_PNG)?,
+            ])
+        })
+        .as_ref()
 }
 
 fn decode_alpha(bytes: &[u8]) -> Option<IconMask> {

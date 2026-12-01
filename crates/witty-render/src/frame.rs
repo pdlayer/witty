@@ -202,6 +202,8 @@ pub struct FrameOptions<'a> {
     pub hover_link: u32,
     /// Whether cells with the blink attribute are visible this phase.
     pub blink_on: bool,
+    /// Visual subpixel vertical offset for smooth scrolling.
+    pub scroll_offset_px: f32,
 }
 
 impl Default for FrameOptions<'_> {
@@ -220,6 +222,7 @@ impl Default for FrameOptions<'_> {
             cursor_trail: None,
             hover_link: 0,
             blink_on: true,
+            scroll_offset_px: 0.0,
         }
     }
 }
@@ -229,16 +232,18 @@ pub struct FrameBuilder {
     // Reused between rows and frames to avoid per-row allocations.
     scratch_run: Vec<RunCell>,
     scratch_columns: Vec<usize>,
+    row_scratch: Vec<Cell>,
     /// Atlas coordinates of each image, keyed by image id, with the atlas
-    /// reset count and image version they belong to.
+    /// id, reset count and image version they belong to.
     image_uvs: HashMap<u64, ImageTexture>,
     /// Cached atlas UVs for the Minimize, Maximize, Close icons, paired with
-    /// the atlas reset count they belong to.
-    titlebar_icons: Option<(u64, [[f32; 4]; 3])>,
+    /// the atlas id and reset count they belong to.
+    titlebar_icons: Option<(u64, u64, [[f32; 4]; 3])>,
 }
 
 #[derive(Clone, Copy)]
 struct ImageTexture {
+    atlas_id: u64,
     resets: u64,
     version: u64,
     uv: [f32; 4],
@@ -312,11 +317,39 @@ impl FrameBuilder {
             && term.scroll_offset == 0
             && cursor.is_some();
 
-        let mut row_scratch: Vec<Cell> = Vec::new();
-        for y in 0..grid.rows {
-            let row_ref = term.visible_row(y);
-            let row = row_ref.to_cells(&mut row_scratch);
-            let history_row = visible_start + y;
+        let now = Instant::now();
+        let active_bloom = opts.copy_flash.and_then(|flash| {
+            let t = now
+                .saturating_duration_since(flash.start)
+                .as_secs_f32()
+                / COPY_FLASH_DURATION.as_secs_f32();
+            (t < 1.0).then(|| {
+                let ease = (1.0 - t).powi(3);
+                let spread = 1.0 + 0.45 * (1.0 - ease);
+                (flash.selection.normalized(), ease, spread)
+            })
+        });
+        let (extra_top, extra_bottom) = if opts.scroll_offset_px > 0.0 {
+            ((opts.scroll_offset_px / metrics.height.max(1.0)).ceil() as isize, 0)
+        } else if opts.scroll_offset_px < 0.0 {
+            (0, (-opts.scroll_offset_px / metrics.height.max(1.0)).ceil() as isize)
+        } else {
+            (0, 0)
+        };
+        for y_rel in -extra_top..(grid.rows as isize + extra_bottom) {
+            let Some(history_row) = visible_start.checked_add_signed(y_rel) else {
+                continue;
+            };
+            let Some(row_ref) = term.history_row(history_row) else {
+                continue;
+            };
+            let row_y = opts.padding[1] + y_rel as f32 * metrics.height + opts.scroll_offset_px;
+            if row_y + metrics.height < 0.0 || row_y > height as f32 {
+                continue;
+            }
+            let screen_y = usize::try_from(y_rel).ok().filter(|&y| y < grid.rows);
+            let row = row_ref.to_cells(&mut self.row_scratch);
+            let row_has_settling = screen_y.is_some_and(|y| opts.settling.iter().any(|s| s.row == y));
             let hl_start = opts.highlights.partition_point(|h| h.row < history_row);
             let hl_len = opts.highlights[hl_start..]
                 .iter()
@@ -325,7 +358,7 @@ impl FrameBuilder {
             let row_hl = &opts.highlights[hl_start..hl_start + hl_len];
             let cursor_block_row = cursor_on
                 && cursor_style == CursorStyle::Block
-                && cursor.is_some_and(|(_, cy)| cy == y);
+                && screen_y.is_some_and(|y| cursor.is_some_and(|(_, cy)| cy == y));
             let selection_here = opts.selection.is_some_and(|sel| {
                 let sel = sel.normalized();
                 history_row >= sel.start.0 && history_row <= sel.end.0
@@ -341,8 +374,9 @@ impl FrameBuilder {
                     x += 1;
                     continue;
                 }
-                let block =
-                    cursor_on && cursor_style == CursorStyle::Block && cursor == Some((x, y));
+                let block = cursor_on
+                    && cursor_style == CursorStyle::Block
+                    && screen_y.is_some_and(|y| cursor == Some((x, y)));
                 let bg = cell_bg(&cell, palette, history_row, x, opts, block, row_hl);
                 let start = x;
                 x += if cell.wide { 2 } else { 1 };
@@ -352,8 +386,9 @@ impl FrameBuilder {
                         x += 1;
                         continue;
                     }
-                    let next_block =
-                        cursor_on && cursor_style == CursorStyle::Block && cursor == Some((x, y));
+                    let next_block = cursor_on
+                        && cursor_style == CursorStyle::Block
+                        && screen_y.is_some_and(|y| cursor == Some((x, y)));
                     let next_bg = cell_bg(&next, palette, history_row, x, opts, next_block, row_hl);
                     if next_bg != bg {
                         break;
@@ -364,7 +399,7 @@ impl FrameBuilder {
                     push_solid(
                         &mut frame,
                         opts.padding[0] + start as f32 * metrics.width,
-                        opts.padding[1] + y as f32 * metrics.height,
+                        row_y,
                         (x - start) as f32 * metrics.width,
                         metrics.height,
                         white_uv,
@@ -425,8 +460,9 @@ impl FrameBuilder {
                     if cell.attrs.hidden || cell.ch == ' ' || (cell.attrs.blink && !opts.blink_on) {
                         continue;
                     }
-                    let block =
-                        cursor_on && cursor_style == CursorStyle::Block && cursor == Some((col, y));
+                    let block = cursor_on
+                        && cursor_style == CursorStyle::Block
+                        && screen_y.is_some_and(|y| cursor == Some((col, y)));
                     let color = cell_fg(&cell, palette, col, block, row_hl);
                     let mut glyph_color = if glyph.glyph.is_color {
                         [1.0, 1.0, 1.0, 1.0]
@@ -437,67 +473,47 @@ impl FrameBuilder {
                         + col as f32 * metrics.width
                         + glyph.glyph.left
                         + glyph.x_offset;
-                    let mut gy = opts.padding[1] + y as f32 * metrics.height + metrics.baseline
-                        - glyph.glyph.top;
+                    let mut gy = row_y + metrics.baseline - glyph.glyph.top;
                     // Only a glyph the user typed, still in the cell where it
                     // was echoed, settles into place.
-                    if let Some(settling) = opts.settling.iter().find(|settling| {
-                        settling.row == y && settling.col == col && settling.ch == cell.ch
-                    }) {
-                        let progress =
-                            settling.start.elapsed().as_secs_f32() / SETTLE_DURATION.as_secs_f32();
+                    if row_has_settling
+                        && let Some(y) = screen_y
+                        && let Some(settling) = opts.settling.iter().find(|settling| {
+                            settling.row == y && settling.col == col && settling.ch == cell.ch
+                        })
+                    {
+                        let progress = now
+                            .saturating_duration_since(settling.start)
+                            .as_secs_f32()
+                            / SETTLE_DURATION.as_secs_f32();
                         let (rise, alpha) = settle_style(progress);
                         gy += rise;
                         glyph_color[3] *= alpha;
                     }
                     // Soft per-glyph bloom when this cell was just copied.
-                    if let Some(flash) = opts.copy_flash
-                        && flash.selection.contains(visible_start + y, col)
+                    if let Some((sel, ease, spread)) = active_bloom
+                        && sel.contains(history_row, col)
                     {
-                        let t =
-                            flash.start.elapsed().as_secs_f32() / COPY_FLASH_DURATION.as_secs_f32();
-                        if t < 1.0 {
-                            let ease = (1.0 - t).powi(3);
-                            let spread = 1.0 + 0.45 * (1.0 - ease);
-                            let glow = [
-                                glyph_color[0] * 0.5 + 0.5,
-                                glyph_color[1] * 0.5 + 0.5,
-                                glyph_color[2] * 0.5 + 0.5,
-                            ];
-                            let r1 = 1.3 * spread;
-                            let r2 = 2.6 * spread;
-                            let r3 = 4.0 * spread;
-                            let d2 = r2 * 0.707;
-                            let a1 = 0.11 * ease * glyph_color[3];
-                            let a2 = 0.055 * ease * glyph_color[3];
-                            let a3 = 0.025 * ease * glyph_color[3];
-                            for (ox, oy, a) in [
-                                (-r1, 0.0, a1),
-                                (r1, 0.0, a1),
-                                (0.0, -r1, a1),
-                                (0.0, r1, a1),
-                                (-d2, -d2, a2),
-                                (d2, -d2, a2),
-                                (-d2, d2, a2),
-                                (d2, d2, a2),
-                                (-r3, 0.0, a3),
-                                (r3, 0.0, a3),
-                                (0.0, -r3, a3),
-                                (0.0, r3, a3),
-                            ] {
-                                push_quad(
-                                    &mut frame,
-                                    gx + ox,
-                                    gy + oy,
-                                    glyph.glyph.width,
-                                    glyph.glyph.height,
-                                    glyph.glyph.uv,
-                                    [glow[0], glow[1], glow[2], a],
-                                );
-                            }
-                            for c in &mut glyph_color[..3] {
-                                *c += (1.0 - *c) * 0.38 * ease;
-                            }
+                        let glow = [
+                            glyph_color[0] * 0.5 + 0.5,
+                            glyph_color[1] * 0.5 + 0.5,
+                            glyph_color[2] * 0.5 + 0.5,
+                        ];
+                        let d = 1.6 * spread;
+                        let a = 0.14 * ease * glyph_color[3];
+                        for (ox, oy) in [(-d, -d), (d, -d), (-d, d), (d, d)] {
+                            push_quad(
+                                &mut frame,
+                                gx + ox,
+                                gy + oy,
+                                glyph.glyph.width,
+                                glyph.glyph.height,
+                                glyph.glyph.uv,
+                                [glow[0], glow[1], glow[2], a],
+                            );
+                        }
+                        for c in &mut glyph_color[..3] {
+                            *c += (1.0 - *c) * 0.38 * ease;
                         }
                     }
                     push_quad(
@@ -514,11 +530,12 @@ impl FrameBuilder {
                 // Decorations are drawn per cell so wide characters work.
                 for &col in &self.scratch_columns {
                     let cell = row.get(col).copied().unwrap_or_default();
-                    let block =
-                        cursor_on && cursor_style == CursorStyle::Block && cursor == Some((col, y));
+                    let block = cursor_on
+                        && cursor_style == CursorStyle::Block
+                        && screen_y.is_some_and(|y| cursor == Some((col, y)));
                     let color = cell_fg(&cell, palette, col, block, row_hl);
                     let cell_x = opts.padding[0] + col as f32 * metrics.width;
-                    let cell_y = opts.padding[1] + y as f32 * metrics.height;
+                    let cell_y = row_y;
                     let cell_width = metrics.width * if cell.wide { 2.0 } else { 1.0 };
                     let hovered = cell.link != 0 && cell.link == opts.hover_link;
                     let style = if hovered {
@@ -717,7 +734,7 @@ impl FrameBuilder {
 
         // Dust particles from erased text, drifting away in the breeze.
         for cell in opts.dust {
-            let elapsed = cell.start.elapsed();
+            let elapsed = now.saturating_duration_since(cell.start);
             if elapsed < cell.delay {
                 continue;
             }
@@ -807,20 +824,36 @@ impl FrameBuilder {
     }
 
     fn ensure_titlebar_icons(&mut self, fonts: &mut FontSet) -> Option<[[f32; 4]; 3]> {
+        let atlas_id = fonts.atlas().id();
         let resets = fonts.atlas().reset_count();
-        if let Some((cached_resets, uvs)) = self.titlebar_icons
+        if let Some((cached_id, cached_resets, uvs)) = self.titlebar_icons
+            && cached_id == atlas_id
             && cached_resets == resets
         {
             return Some(uvs);
         }
         let [min, max, close] = crate::icons::load_titlebar_icons()?;
-        let atlas = fonts.atlas_mut();
-        let min_uv = atlas.insert_mask(min.width, min.height, &min.alpha)?;
-        let max_uv = atlas.insert_mask(max.width, max.height, &max.alpha)?;
-        let close_uv = atlas.insert_mask(close.width, close.height, &close.alpha)?;
-        let uvs = [min_uv, max_uv, close_uv];
-        self.titlebar_icons = Some((resets, uvs));
-        Some(uvs)
+        let inserted = {
+            let atlas = fonts.atlas_mut();
+            atlas
+                .insert_mask(min.width, min.height, &min.alpha)
+                .and_then(|min_uv| {
+                    atlas
+                        .insert_mask(max.width, max.height, &max.alpha)
+                        .and_then(|max_uv| {
+                            atlas
+                                .insert_mask(close.width, close.height, &close.alpha)
+                                .map(|close_uv| [min_uv, max_uv, close_uv])
+                        })
+                })
+        };
+        if let Some(uvs) = inserted {
+            self.titlebar_icons = Some((atlas_id, resets, uvs));
+            Some(uvs)
+        } else {
+            fonts.clear_atlas();
+            None
+        }
     }
 }
 
@@ -860,6 +893,7 @@ impl FrameBuilder {
             Screen::Main
         };
         let first_row = term.visible_start();
+        let atlas_id = fonts.atlas().id();
         let resets = fonts.atlas().reset_count();
         for placement in &term.graphics.placements {
             if (placement.z < 0) != under_text
@@ -871,9 +905,16 @@ impl FrameBuilder {
                 continue;
             };
             let uv = match self.image_uvs.get(&placement.image) {
-                Some(entry) if entry.resets == resets && entry.version == image.version => entry.uv,
                 Some(entry)
-                    if entry.resets == resets
+                    if entry.atlas_id == atlas_id
+                        && entry.resets == resets
+                        && entry.version == image.version =>
+                {
+                    entry.uv
+                }
+                Some(entry)
+                    if entry.atlas_id == atlas_id
+                        && entry.resets == resets
                         && entry.width == image.width
                         && entry.height == image.height
                         && fonts.atlas_mut().update_rgba(
@@ -910,6 +951,7 @@ impl FrameBuilder {
                     self.image_uvs.insert(
                         placement.image,
                         ImageTexture {
+                            atlas_id,
                             resets,
                             version: image.version,
                             uv,

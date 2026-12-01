@@ -471,10 +471,10 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         // Animations are paced here instead of asking for another redraw from
         // inside `redraw`, which the compositor would serve as fast as it can.
-        let animating = state.pty_pending
-            || !state.settling.is_empty()
+        let animating = !state.settling.is_empty()
             || !state.dust.is_empty()
             || state.copy_flash.is_some()
+            || state.scroll_offset_px != 0.0
             || state.trail.rendering;
         let mut wake = None;
         if animating {
@@ -715,6 +715,12 @@ struct State {
     hover_titlebar: Option<TitlebarButton>,
     /// Last click on the empty titlebar area, for double-click maximize.
     last_titlebar_click: Option<Instant>,
+    /// Visual pixel offset that decays to 0 for smooth scrolling.
+    scroll_offset_px: f32,
+    last_scroll_offset: usize,
+    last_visible_start: usize,
+    scroll_anim_at: Instant,
+    last_cursor: CursorIcon,
 }
 
 impl State {
@@ -855,6 +861,11 @@ impl State {
             hover_link: 0,
             hover_titlebar: None,
             last_titlebar_click: None,
+            scroll_offset_px: 0.0,
+            last_scroll_offset: 0,
+            last_visible_start: 0,
+            scroll_anim_at: Instant::now(),
+            last_cursor: CursorIcon::Text,
             next_blink: Instant::now() + BLINK_INTERVAL,
             next_animation_frame: Instant::now(),
             sync_started_at: None,
@@ -1166,6 +1177,7 @@ impl State {
         self.erase_streak_at = Some(now);
 
         if self.erase_streak >= ERASE_DUST_THRESHOLD {
+            const MAX_DUST_CELLS: usize = 160;
             let bulk = erased.len() > 1;
             for (idx, (col, color)) in erased.into_iter().rev().enumerate() {
                 self.dust_seed = self.dust_seed.wrapping_add(1);
@@ -1182,6 +1194,10 @@ impl State {
                     delay,
                     seed: self.dust_seed,
                 });
+            }
+            if self.dust.len() > MAX_DUST_CELLS {
+                let drop = self.dust.len() - MAX_DUST_CELLS;
+                self.dust.drain(..drop);
             }
         }
     }
@@ -1245,6 +1261,9 @@ impl State {
     /// stopped delivering frames.
     #[cfg(unix)]
     fn check_foreground(&mut self) {
+        if !self.term.state().alt_active && self.alt_owner.is_none() {
+            return;
+        }
         let Some(shell) = self.shell_pgrp else {
             return;
         };
@@ -1325,9 +1344,43 @@ impl State {
             self.copy_flash = None;
         }
 
+        // Smooth scroll: convert user-initiated scroll jumps into a decaying
+        // pixel offset. When output pushes new lines while scrolled up,
+        // `scroll_offset` grows alongside `scrollback.len()` so `visible_start`
+        // does not move; checking both avoids spurious jiggle.
+        let cur_scroll = self.term.state().scroll_offset;
+        let cur_visible_start = self.term.state().visible_start();
+        if self.term.state().alt_active {
+            self.scroll_offset_px = 0.0;
+            self.last_scroll_offset = 0;
+            self.last_visible_start = 0;
+        } else {
+            let cell_h = self.fonts.metrics().height.max(1.0);
+            if cur_scroll != self.last_scroll_offset && cur_visible_start != self.last_visible_start
+            {
+                let delta = cur_scroll as isize - self.last_scroll_offset as isize;
+                let max_px = cell_h * 4.0;
+                self.scroll_offset_px =
+                    (self.scroll_offset_px - delta as f32 * cell_h).clamp(-max_px, max_px);
+            }
+            self.last_scroll_offset = cur_scroll;
+            self.last_visible_start = cur_visible_start;
+            let dt = now
+                .saturating_duration_since(self.scroll_anim_at)
+                .as_secs_f32()
+                .min(0.05);
+            self.scroll_anim_at = now;
+            if self.scroll_offset_px != 0.0 {
+                self.scroll_offset_px *= (-dt / 0.055).exp();
+                if self.scroll_offset_px.abs() < 0.35 {
+                    self.scroll_offset_px = 0.0;
+                }
+            }
+        }
+
         let build_started = Instant::now();
         let frame = {
-            let bar_text = self.search.bar_text();
+            let bar_text = self.search.active.then(|| self.search.bar_text());
             let titlebar_h = self.titlebar_height();
             let titlebar_bw = self.titlebar_button_width();
             let opts = FrameOptions {
@@ -1336,9 +1389,7 @@ impl State {
                 selection: self.selection,
                 highlights: &self.search.matches,
                 preedit: self.preedit.as_deref(),
-                search: self.search.active.then_some(SearchBar {
-                    text: bar_text.as_str(),
-                }),
+                search: bar_text.as_deref().map(|text| SearchBar { text }),
                 titlebar: (titlebar_h > 0.0).then_some(Titlebar {
                         title: self.title.as_str(),
                         height: titlebar_h,
@@ -1355,6 +1406,7 @@ impl State {
                 }),
                 hover_link: self.hover_link,
                 blink_on: self.blink_on,
+                scroll_offset_px: self.scroll_offset_px,
             };
             self.frame_builder.build(
                 &mut self.fonts,
@@ -1926,15 +1978,27 @@ impl State {
         }
     }
 
+    fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if self.last_cursor != icon {
+            self.last_cursor = icon;
+            self.window.set_cursor(icon);
+        }
+    }
+
     fn cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         debug!(x = position.x, y = position.y, "cursor moved");
+        let resize_dir = self.resize_direction_at(position);
         let prev_tb = self.hover_titlebar;
-        self.hover_titlebar = self.titlebar_button_at(position);
+        self.hover_titlebar = if resize_dir.is_some() {
+            None
+        } else {
+            self.titlebar_button_at(position)
+        };
         if self.hover_titlebar != prev_tb {
             self.window.request_redraw();
         }
         if !self.selecting {
-            if let Some(dir) = self.resize_direction_at(position) {
+            if let Some(dir) = resize_dir {
                 let icon = match dir {
                     ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
                     ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
@@ -1945,15 +2009,15 @@ impl State {
                         CursorIcon::NwseResize
                     }
                 };
-                self.window.set_cursor(icon);
+                self.set_cursor_icon(icon);
             } else if position.y < self.titlebar_height() as f64 {
-                self.window.set_cursor(if self.hover_titlebar.is_some() {
+                self.set_cursor_icon(if self.hover_titlebar.is_some() {
                     CursorIcon::Pointer
                 } else {
                     CursorIcon::Default
                 });
             } else {
-                self.window.set_cursor(if self.hover_link != 0 {
+                self.set_cursor_icon(if self.hover_link != 0 {
                     CursorIcon::Pointer
                 } else {
                     CursorIcon::Text
@@ -1968,6 +2032,10 @@ impl State {
             return;
         }
 
+        if position.y < self.titlebar_height() as f64 {
+            return;
+        }
+
         let mode = self.term.state().modes.mouse_mode;
         if let Some(button) = motion_report(mode, self.mouse_button_down)
             && !self.modifiers.shift_key()
@@ -1978,7 +2046,9 @@ impl State {
 
     /// Highlight the OSC 8 link under the pointer while Ctrl is held.
     fn update_hover(&mut self) {
-        let link = if self.focused && self.modifiers.control_key() {
+        let in_chrome = self.mouse_pos.y < self.titlebar_height() as f64
+            || self.resize_direction_at(self.mouse_pos).is_some();
+        let link = if !in_chrome && self.focused && self.modifiers.control_key() {
             let (col, row) = self.screen_cell(self.mouse_pos);
             self.term.state().visible_row(row).get(col).link
         } else {
@@ -1988,11 +2058,13 @@ impl State {
             return;
         }
         self.hover_link = link;
-        self.window.set_cursor(if link == 0 {
-            CursorIcon::Text
-        } else {
-            CursorIcon::Pointer
-        });
+        if !in_chrome {
+            self.set_cursor_icon(if link == 0 {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Pointer
+            });
+        }
         self.window.request_redraw();
     }
 
@@ -2022,7 +2094,7 @@ impl State {
     fn cursor_left(&mut self) {
         let changed = self.hover_titlebar.take().is_some() || self.hover_link != 0;
         self.hover_link = 0;
-        self.window.set_cursor(CursorIcon::Text);
+        self.set_cursor_icon(CursorIcon::Text);
         if changed {
             self.window.request_redraw();
         }
@@ -2037,10 +2109,9 @@ impl State {
             MouseButton::Right => 2,
             _ => return,
         };
-        self.mouse_button_down = if pressed { Some(code) } else { None };
 
-        if pressed && button == MouseButton::Right && self.mouse_pos.y < self.titlebar_height() as f64
-        {
+        let in_titlebar = self.mouse_pos.y < self.titlebar_height() as f64;
+        if pressed && button == MouseButton::Right && in_titlebar {
             self.window.show_window_menu(self.mouse_pos);
             return;
         }
@@ -2050,7 +2121,7 @@ impl State {
                 let _ = self.window.drag_resize_window(dir);
                 return;
             }
-            if self.mouse_pos.y < self.titlebar_height() as f64 {
+            if in_titlebar {
                 match self.titlebar_button_at(self.mouse_pos) {
                     Some(TitlebarButton::Minimize) => self.window.set_minimized(true),
                     Some(TitlebarButton::Maximize) => {
@@ -2077,6 +2148,12 @@ impl State {
                 return;
             }
         }
+
+        if !pressed && in_titlebar && self.mouse_button_down.is_none() {
+            return;
+        }
+
+        self.mouse_button_down = if pressed { Some(code) } else { None };
 
         // Ctrl+click opens a link even when the program tracks the mouse.
         if pressed

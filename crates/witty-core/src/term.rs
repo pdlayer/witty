@@ -339,7 +339,7 @@ impl TerminalState {
     }
 
     pub fn cursor_position(&self) -> Option<(usize, usize)> {
-        if self.scroll_offset == 0 {
+        if self.alt_active || self.scroll_offset == 0 {
             let grid = self.active_grid();
             Some((grid.cursor.x, grid.cursor.y))
         } else {
@@ -520,10 +520,13 @@ impl TerminalState {
             self.scroll_offset = 0;
             return;
         }
+        let pushed = rows.len();
         for row in rows {
             self.push_history_row(row);
         }
-        self.scroll_offset = 0;
+        if self.scroll_offset > 0 {
+            self.scroll_offset = (self.scroll_offset + pushed).min(self.scrollback.len());
+        }
     }
 
     fn push_history_row(&mut self, row: GridRow) {
@@ -681,7 +684,6 @@ impl TerminalState {
             self.grid_mut().put_ascii(byte, pen, &mut removed);
             self.push_scrollback(removed);
             self.last_printed = Some(byte as char);
-            self.scroll_offset = 0;
             self.dirty = true;
             return;
         }
@@ -690,7 +692,6 @@ impl TerminalState {
         let removed = self.grid_mut().put_ascii_str(text.as_bytes(), pen);
         self.push_scrollback(removed);
         self.last_printed = text.chars().next_back();
-        self.scroll_offset = 0;
         self.dirty = true;
         // Keep the allocation for the next batch.
         text.clear();
@@ -1534,7 +1535,6 @@ impl Perform for TerminalState {
         let removed = self.grid_mut().put_char(c, pen);
         self.push_scrollback(removed);
         self.last_printed = Some(c);
-        self.scroll_offset = 0;
         self.dirty = true;
     }
 

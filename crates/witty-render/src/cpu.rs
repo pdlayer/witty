@@ -70,16 +70,31 @@ fn draw_quad(
     quad: &Quad,
     atlas: &Atlas,
 ) {
-    let x0 = quad.x.floor().max(0.0) as i64;
-    let y0 = quad.y.floor().max(0.0) as i64;
-    let x1 = ((quad.x + quad.width).ceil() as i64).min(width as i64);
-    let y1 = ((quad.y + quad.height).ceil() as i64).min(height as i64);
+    let x0 = (quad.x - 0.5).ceil().max(0.0) as i64;
+    let y0 = (quad.y - 0.5).ceil().max(0.0) as i64;
+    let x1 = ((quad.x + quad.width - 0.5).ceil() as i64).min(width as i64);
+    let y1 = ((quad.y + quad.height - 0.5).ceil() as i64).min(height as i64);
     if x1 <= x0 || y1 <= y0 || quad.width <= 0.0 || quad.height <= 0.0 {
         return;
     }
 
     let solid = quad.uv[0] == quad.uv[2] && quad.uv[1] == quad.uv[3];
+    if solid && quad.color[3] >= 1.0 {
+        let packed = pack(quad.color);
+        let sx0 = x0 as usize;
+        let sx1 = x1 as usize;
+        for y in y0..y1 {
+            let row = y as usize * stride;
+            pixels[row + sx0..row + sx1].fill(packed);
+        }
+        return;
+    }
+
     let atlas_size = atlas.size as f32;
+    let u_min = quad.uv[0].min(quad.uv[2]);
+    let u_max = quad.uv[0].max(quad.uv[2]);
+    let v_min = quad.uv[1].min(quad.uv[3]);
+    let v_max = quad.uv[1].max(quad.uv[3]);
 
     for y in y0..y1 {
         let row = y as usize * stride;
@@ -87,10 +102,12 @@ fn draw_quad(
             let (mut r, mut g, mut b, mut a) = if solid {
                 (quad.color[0], quad.color[1], quad.color[2], quad.color[3])
             } else {
-                let u =
-                    quad.uv[0] + (x as f32 + 0.5 - quad.x) / quad.width * (quad.uv[2] - quad.uv[0]);
-                let v = quad.uv[1]
-                    + (y as f32 + 0.5 - quad.y) / quad.height * (quad.uv[3] - quad.uv[1]);
+                let u = (quad.uv[0]
+                    + (x as f32 + 0.5 - quad.x) / quad.width * (quad.uv[2] - quad.uv[0]))
+                    .clamp(u_min, u_max);
+                let v = (quad.uv[1]
+                    + (y as f32 + 0.5 - quad.y) / quad.height * (quad.uv[3] - quad.uv[1]))
+                    .clamp(v_min, v_max);
                 let tx = (u * atlas_size).clamp(0.0, atlas_size - 1.0) as u32;
                 let ty = (v * atlas_size).clamp(0.0, atlas_size - 1.0) as u32;
                 let idx = ((ty * atlas.size + tx) * 4) as usize;

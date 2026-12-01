@@ -156,7 +156,7 @@ fn csi_u(code: u32, param: u8, event: Option<u8>, text: Option<&str>) -> Vec<u8>
         }
         if let Some(text) = text {
             out.push(';');
-            let points: Vec<String> = text.chars().map(|ch| format!("{:x}", ch as u32)).collect();
+            let points: Vec<String> = text.chars().map(|ch| format!("{}", ch as u32)).collect();
             out.push_str(&points.join(":"));
         }
     }
@@ -658,6 +658,6 @@ fn csi_u_omits_defaults_and_encodes_events_and_text() {
     assert_eq!(csi_u(97, 1, None, None).as_slice(), b"\x1b[97u");
     assert_eq!(csi_u(97, 5, None, None).as_slice(), b"\x1b[97;5u");
     assert_eq!(csi_u(97, 5, Some(3), None).as_slice(), b"\x1b[97;5:3u");
-    assert_eq!(csi_u(97, 2, None, Some("A")).as_slice(), b"\x1b[97;2;41u");
+    assert_eq!(csi_u(97, 2, None, Some("A")).as_slice(), b"\x1b[97;2;65u");
     assert_eq!(pua_code(NamedKey::CapsLock), Some(57358));
 }

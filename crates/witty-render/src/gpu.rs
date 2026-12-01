@@ -613,8 +613,24 @@ impl GpuRenderer {
         if size.width == 0 || size.height == 0 {
             return Ok(false);
         }
+        let extent = self
+            .device
+            .physical_device()
+            .surface_capabilities(self.swapchain.surface(), Default::default())
+            .map(|caps| {
+                caps.current_extent.unwrap_or([
+                    size.width
+                        .clamp(caps.min_image_extent[0], caps.max_image_extent[0]),
+                    size.height
+                        .clamp(caps.min_image_extent[1], caps.max_image_extent[1]),
+                ])
+            })
+            .unwrap_or([size.width, size.height]);
+        if extent[0] == 0 || extent[1] == 0 {
+            return Ok(false);
+        }
         let (swapchain, images) = match self.swapchain.recreate(SwapchainCreateInfo {
-            image_extent: [size.width, size.height],
+            image_extent: extent,
             ..self.swapchain.create_info()
         }) {
             Ok(value) => value,
@@ -631,7 +647,7 @@ impl GpuRenderer {
         self.framebuffers = make_framebuffers(&images, &self.render_pass)?;
         self.images = images;
         self.swapchain = swapchain;
-        self.viewport.extent = [size.width as f32, size.height as f32];
+        self.viewport.extent = [extent[0] as f32, extent[1] as f32];
         self.recreate_swapchain = false;
         Ok(true)
     }
@@ -724,12 +740,20 @@ impl GpuRenderer {
     }
 }
 
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn clear_color(color: [f32; 4], srgb: bool) -> [f32; 4] {
     if srgb {
         [
-            color[0].powf(2.2),
-            color[1].powf(2.2),
-            color[2].powf(2.2),
+            srgb_to_linear(color[0]),
+            srgb_to_linear(color[1]),
+            srgb_to_linear(color[2]),
             color[3],
         ]
     } else {

@@ -56,7 +56,12 @@ impl DirtyRect {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Atlas {
+    id: u64,
     pub size: u32,
     pub data: Vec<u8>,
     pub version: u64,
@@ -77,6 +82,7 @@ impl Default for Atlas {
 impl Atlas {
     pub fn new() -> Self {
         let mut atlas = Self {
+            id: NEXT_ATLAS_ID.fetch_add(1, Ordering::Relaxed),
             size: ATLAS_SIZE,
             data: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
             version: 1,
@@ -105,6 +111,10 @@ impl Atlas {
 
     pub fn white_uv(&self) -> [f32; 2] {
         self.white_uv
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Number of times the atlas has been reset. Shaping uses this to detect

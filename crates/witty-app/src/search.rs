@@ -64,6 +64,9 @@ impl SearchState {
     }
 
     pub fn scroll_to_current(&self, term: &mut TerminalState) {
+        if term.alt_active {
+            return;
+        }
         let Some(found) = self.matches.get(self.current) else {
             return;
         };
@@ -113,6 +116,8 @@ pub fn find_matches(term: &TerminalState, query: &str) -> Vec<Highlight> {
 
     let mut matches = Vec::new();
     let mut scratch = Vec::new();
+    let mut chars: Vec<char> = Vec::with_capacity(grid.cols);
+    let mut display: Vec<(usize, usize)> = Vec::with_capacity(grid.cols);
     let first_row = total_rows.saturating_sub(SCAN_ROWS);
     for row in first_row..total_rows {
         let Some(row_ref) = term.history_row(row) else {
@@ -122,8 +127,8 @@ pub fn find_matches(term: &TerminalState, query: &str) -> Vec<Highlight> {
         // Keep one entry per character and a parallel display-column map, so
         // wide characters match without padding and highlights still cover
         // both of their cells.
-        let mut chars: Vec<char> = Vec::with_capacity(cells.len());
-        let mut display: Vec<(usize, usize)> = Vec::with_capacity(cells.len());
+        chars.clear();
+        display.clear();
         let mut column = 0;
         for cell in cells {
             if cell.continuation {
