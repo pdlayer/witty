@@ -44,6 +44,11 @@ A fast, native, GPU-based terminal emulator for Linux.
   half-drawn frame
 - The wheel scrolls pagers and editors on the alternate screen (`CSI ? 1007`)
 - A broad JSONC config, and `witty config` to edit it in a TUI
+- Custom client-side titlebar (`window.decorations: true`) with bundled icons,
+  drag/resize, double-click maximize and right-click window menu
+- Optional visual effects (off by default): dust particles on bulk erase
+  (`erase_dust`), per-glyph copy bloom (`copy_bloom`) and smooth scrolling
+  (`smooth_scroll`)
 - CPU-side text layout shared by both renderers, so the fallback looks
   the same as the GPU path
 
@@ -137,7 +142,7 @@ created by `witty config`; every field is optional.
     "width": 1000,
     "height": 640,
     "padding": 4,          // logical pixels
-    "decorations": true
+    "decorations": true    // custom client-side titlebar; false = borderless
   },
 
   "colors": {
@@ -160,6 +165,9 @@ created by `witty config`; every field is optional.
   "cursor_trail_decay": [0.1, 0.4], // fastest and slowest catch-up, seconds
   "cursor_trail_start_threshold": 2, // cells; smaller jumps stay crisp
   "copy_on_select": false,
+  "erase_dust": false,     // dust particles when erasing multiple characters
+  "copy_bloom": false,     // soft per-glyph bloom on copy
+  "smooth_scroll": false,  // subpixel smooth scrolling in scrollback
   "renderer": "auto"       // "auto" | "gpu" | "cpu"
 }
 ```
