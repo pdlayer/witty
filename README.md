@@ -237,18 +237,18 @@ kwi 0.1.0.
 
 | Benchmark | witty | foot | kitty | Konsole | alacritty | kwi |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `unicode` | 120 | 64 | 20 | 73 | 142 | 52 |
-| `cursor_motion` | 343 | 336 | 131 | 49 | 155 | 147 |
-| `dense_cells` | 155 | 172 | 160 | 45 | 145 | 139 |
-| `light_cells` | 351 | 277 | 522 | 25 | 147 | 371 |
-| `medium_cells` | 191 | 45 | 114 | 16 | 122 | 119 |
-| `sync_medium_cells` | 184 | 51 | 70 | 4 | 124 | 3 |
-| `scrolling_fullscreen` | 214 | 258 | 254 | 44 | 132 | 75 |
-| `scrolling` | 6.7 | 7.1 | 7.0 | 5.8 | 7.1 | 5.4 |
-| `scrolling_top_region` | 6.7 | 7.0 | 7.0 | 6.8 | 7.1 | 6.8 |
+| `unicode` | 102.8 | 43.0 | 12.7 | 69.1 | 132.6 | 23.9 |
+| `cursor_motion` | 44.2 | 38.8 | 41.3 | 11.7 | 30.3 | 32.5 |
+| `dense_cells` | 12.5 | 11.2 | 16.2 | 3.6 | 9.7 | 10.2 |
+| `light_cells` | 187.2 | 247.2 | 483.4 | 17.7 | 131.6 | 233.7 |
+| `medium_cells` | 105.5 | 39.0 | 81.8 | 11.3 | 87.4 | 84.7 |
+| `sync_medium_cells` | 99.8 | 38.4 | 45.7 | 3.1 | 84.7 | 1.6 |
+| `scrolling_fullscreen` | 220.8 | 227.2 | 254.2 | 43.5 | 129.0 | 63.5 |
+| `scrolling` | 6.7 | 7.0 | 6.9 | 5.8 | 7.1 | 5.4 |
+| `scrolling_top_region` | 6.8 | 7.0 | 7.0 | 6.8 | 7.1 | 6.7 |
 | `scrolling_top_small_region` | 6.8 | 7.0 | 7.0 | 6.8 | 7.1 | 6.8 |
-| `scrolling_bottom_region` | 6.8 | 7.1 | 7.1 | 6.5 | 7.1 | 6.8 |
-| `scrolling_bottom_small_region` | 6.7 | 7.1 | 7.0 | 6.7 | 7.1 | 6.8 |
+| `scrolling_bottom_region` | 6.7 | 7.0 | 6.9 | 6.5 | 7.0 | 6.8 |
+| `scrolling_bottom_small_region` | 6.8 | 7.0 | 6.9 | 6.7 | 7.0 | 6.7 |
 
 MB/s, from the mean sample time. vtebench repeats each benchmark script until
 its output reaches `--min-bytes`; when the script's own output is larger, the
