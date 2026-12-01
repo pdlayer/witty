@@ -56,9 +56,9 @@ const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(40);
 /// pending echo is forgotten.
 const ECHO_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum PTY bytes parsed before yielding back to the event loop.
-const PTY_BATCH_BYTES: usize = 128 * 1024;
+const PTY_BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of PTY reads handled in one batch.
-const PTY_BATCH_EVENTS: usize = 64;
+const PTY_BATCH_EVENTS: usize = 256;
 
 /// A key just sent to the PTY that the shell is expected to echo back at a
 /// known cell.
@@ -1015,13 +1015,14 @@ impl State {
             // gets the directory in the window title.
             let state = self.term.state();
             let title = if state.title.is_empty() {
-                state.cwd().unwrap_or("").to_string()
+                state.cwd().unwrap_or("")
             } else {
-                state.title.clone()
+                state.title.as_str()
             };
             if !title.is_empty() && title != self.title {
-                self.window.set_title(&format!("{title} — witty"));
-                self.title = title;
+                let owned = title.to_string();
+                self.window.set_title(&format!("{owned} — witty"));
+                self.title = owned;
             }
         }
 

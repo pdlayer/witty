@@ -86,6 +86,7 @@ pub struct PtySession {
     writer: Option<Box<dyn Write + Send>>,
     child: Box<dyn Child + Send + Sync>,
     rx: Option<Receiver<PtyEvent>>,
+    wake_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -141,7 +142,9 @@ impl PtySession {
         // Bound the queue so a fast producer (for example `yes`) cannot grow
         // memory without limit; the reader blocks and the PTY applies
         // backpressure to the child.
-        let (tx, rx) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::sync_channel(128);
+        let wake_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_wake = wake_pending.clone();
         let thread = std::thread::spawn(move || {
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -153,7 +156,9 @@ impl PtySession {
                     }
                     Ok(n) => {
                         let _ = tx.send(PtyEvent::Data(buf[..n].to_vec()));
-                        wake();
+                        if !reader_wake.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            wake();
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
@@ -170,6 +175,7 @@ impl PtySession {
             writer: Some(writer),
             child,
             rx: Some(rx),
+            wake_pending,
             thread: Some(thread),
         })
     }
@@ -233,6 +239,8 @@ impl PtySession {
     }
 
     pub fn try_recv(&self) -> Option<PtyEvent> {
+        self.wake_pending
+            .store(false, std::sync::atomic::Ordering::Release);
         self.rx.as_ref()?.try_recv().ok()
     }
 
