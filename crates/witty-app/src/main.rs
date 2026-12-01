@@ -1095,6 +1095,9 @@ impl State {
     /// Snapshot the cursor's row when an erase key is pressed on the main
     /// screen so we can detect which characters disappeared.
     fn erase_for(&self, event: &KeyEvent, modifiers: ModifiersState) -> Option<PendingErase> {
+        if !self.config.erase_dust {
+            return None;
+        }
         let state = self.term.state();
         if state.alt_active || state.scroll_offset != 0 || modifiers.super_key() {
             return None;
@@ -1350,10 +1353,10 @@ impl State {
         // does not move; checking both avoids spurious jiggle.
         let cur_scroll = self.term.state().scroll_offset;
         let cur_visible_start = self.term.state().visible_start();
-        if self.term.state().alt_active {
+        if !self.config.smooth_scroll || self.term.state().alt_active {
             self.scroll_offset_px = 0.0;
-            self.last_scroll_offset = 0;
-            self.last_visible_start = 0;
+            self.last_scroll_offset = cur_scroll;
+            self.last_visible_start = cur_visible_start;
         } else {
             let cell_h = self.fonts.metrics().height.max(1.0);
             if cur_scroll != self.last_scroll_offset && cur_visible_start != self.last_visible_start
@@ -1578,11 +1581,13 @@ impl State {
         };
         let text = selection_text(self.term.state(), selection);
         if !text.is_empty() {
-            self.copy_flash = Some(CopyFlash {
-                selection,
-                start: Instant::now(),
-            });
-            self.window.request_redraw();
+            if self.config.copy_bloom {
+                self.copy_flash = Some(CopyFlash {
+                    selection,
+                    start: Instant::now(),
+                });
+                self.window.request_redraw();
+            }
             debug!(chars = text.chars().count(), "copying selection");
             self.set_clipboard(text);
         }

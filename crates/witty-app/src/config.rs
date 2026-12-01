@@ -22,6 +22,12 @@ pub struct Config {
     /// Smallest cursor jump, in cells, that leaves a trail.
     pub cursor_trail_start_threshold: usize,
     pub copy_on_select: bool,
+    /// Dissolve erased text into dust particles when erasing multiple characters.
+    pub erase_dust: bool,
+    /// Soft per-glyph bloom when copying a selection.
+    pub copy_bloom: bool,
+    /// Smooth subpixel vertical decay when scrolling scrollback.
+    pub smooth_scroll: bool,
     /// Text renderer: `auto` tries Vulkan first, `gpu` forces Vulkan and `cpu`
     /// forces the software fallback.
     pub renderer: RendererChoice,
@@ -99,6 +105,9 @@ impl Default for Config {
             cursor_trail_decay: [0.1, 0.4],
             cursor_trail_start_threshold: 2,
             copy_on_select: false,
+            erase_dust: false,
+            copy_bloom: false,
+            smooth_scroll: false,
             renderer: RendererChoice::Auto,
         }
     }

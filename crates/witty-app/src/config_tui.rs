@@ -325,6 +325,21 @@ fn build_fields() -> Vec<Field> {
             |c| c.copy_on_select,
             |c, v| c.copy_on_select = v,
         ),
+        bool_field(
+            "erase_dust",
+            |c| c.erase_dust,
+            |c, v| c.erase_dust = v,
+        ),
+        bool_field(
+            "copy_bloom",
+            |c| c.copy_bloom,
+            |c, v| c.copy_bloom = v,
+        ),
+        bool_field(
+            "smooth_scroll",
+            |c| c.smooth_scroll,
+            |c, v| c.smooth_scroll = v,
+        ),
         int_field(
             "cursor_trail",
             |c| c.cursor_trail,
