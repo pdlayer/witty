@@ -716,6 +716,88 @@ impl TerminalState {
         self.pending = text;
     }
 
+    /// Handle text the parser would see in the ground state, up to (not
+    /// including) the next escape. Mirrors `vte`'s ground handling exactly,
+    /// except that runs of printable ASCII are written as a whole.
+    ///
+    /// Returns the number of bytes consumed. Fewer than `text.len()` means a
+    /// UTF-8 sequence is cut off by the end of the chunk; the caller hands
+    /// the rest to the parser. `before_escape` says an escape follows `text`.
+    pub(crate) fn ground_text(&mut self, text: &[u8], before_escape: bool) -> usize {
+        let mut i = 0;
+        while i < text.len() {
+            match std::str::from_utf8(&text[i..]) {
+                Ok(valid) => {
+                    self.ground_str(valid);
+                    return text.len();
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    // SAFETY: `from_utf8` validated these bytes.
+                    let prefix = unsafe { std::str::from_utf8_unchecked(&text[i..i + valid]) };
+                    self.ground_str(prefix);
+                    i += valid;
+                    match error.error_len() {
+                        Some(len) => {
+                            if len == 1 && text[i] <= 0x9f {
+                                self.execute(text[i]);
+                            } else {
+                                self.print('\u{fffd}');
+                            }
+                            i += len;
+                        }
+                        None if before_escape => {
+                            self.print('\u{fffd}');
+                            return text.len();
+                        }
+                        None => return i,
+                    }
+                }
+            }
+        }
+        i
+    }
+
+    fn ground_str(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let run = printable_ascii_len(&bytes[i..]);
+            if run > 0 {
+                self.print_ascii_run(&bytes[i..i + run]);
+                i += run;
+                continue;
+            }
+            // SAFETY: `i` is on a char boundary: runs and chars advance by
+            // whole characters.
+            let c = unsafe { text.get_unchecked(i..) }
+                .chars()
+                .next()
+                .unwrap_or('\0');
+            match c {
+                '\x00'..='\x1f' | '\u{80}'..='\u{9f}' => self.execute(c as u8),
+                _ => self.print(c),
+            }
+            i += c.len_utf8();
+        }
+    }
+
+    /// Same as printing every byte of `run` (printable ASCII) in turn.
+    fn print_ascii_run(&mut self, run: &[u8]) {
+        if self.charsets[self.active_charset.min(3)] != Charset::Ascii {
+            for &byte in run {
+                self.print(byte as char);
+            }
+            return;
+        }
+        // SAFETY: the run is printable ASCII.
+        self.pending
+            .push_str(unsafe { std::str::from_utf8_unchecked(run) });
+        if self.pending.len() >= 8192 {
+            self.flush_pending();
+        }
+    }
+
     fn translate(&self, c: char) -> char {
         if self.charsets[self.active_charset.min(3)] == Charset::LineDrawing {
             line_drawing(c)
@@ -1673,6 +1755,99 @@ impl Perform for TerminalState {
 /// Only the last escape matters: everything before it was parsed by the time
 /// that escape arrived. `closed_strings` says that a string opened in this
 /// chunk was also closed in it.
+/// Shortest run of plain text worth taking past the parser.
+const MIN_PLAIN_RUN: usize = 16;
+
+/// Smallest distance between two escapes for which the sequence in between
+/// is checked for its end: room for the sequence and a [`MIN_PLAIN_RUN`].
+/// Closer escapes stay with the parser in one batch, as before.
+const SCAN_GAP: usize = 40;
+
+/// Index of the escape after the one at `at`, or the end of `bytes`.
+#[inline]
+fn next_escape(bytes: &[u8], at: usize) -> usize {
+    memchr::memchr(0x1b, &bytes[at + 1..]).map_or(bytes.len(), |offset| at + 1 + offset)
+}
+
+/// Whether `text` ends inside a UTF-8 sequence, which the parser would keep
+/// as a partial character.
+#[inline]
+fn ends_in_partial_utf8(text: &[u8]) -> bool {
+    // An unfinished sequence is at most three bytes long, so only the tail
+    // matters; an invalid sequence earlier in the text does not.
+    let from = text.len().saturating_sub(3);
+    let Some(lead) = (from..text.len())
+        .rev()
+        .find(|&i| !(0x80..=0xbf).contains(&text[i]))
+    else {
+        return false;
+    };
+    if text[lead] < 0xc0 {
+        return false;
+    }
+    matches!(
+        std::str::from_utf8(&text[lead..]),
+        Err(error) if error.valid_up_to() == 0 && error.error_len().is_none()
+    )
+}
+
+/// Length of the leading run of printable ASCII (0x20..=0x7e).
+#[inline]
+fn printable_ascii_len(bytes: &[u8]) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0;
+    // Eight bytes at a time: a word is all printable when no byte is below
+    // 0x20 and none is above 0x7e.
+    while i + 8 <= bytes.len() {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[i..i + 8]);
+        let w = u64::from_le_bytes(word);
+        let below = w.wrapping_sub(LOW * 0x20) & !w & HIGH;
+        let above = (w.wrapping_add(LOW) | w) & HIGH;
+        if below | above != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && (0x20..=0x7e).contains(&bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Length of a complete `ESC [ params intermediates final` sequence at the
+/// start of `bytes`, or `None` when it is incomplete or something the
+/// parser treats specially (embedded controls, misplaced bytes).
+#[inline]
+fn csi_len(bytes: &[u8]) -> Option<usize> {
+    let mut i = 2;
+    while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+        i += 1;
+    }
+    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(byte) if (0x40..=0x7e).contains(byte) => Some(i + 1),
+        _ => None,
+    }
+}
+
+/// Length of a complete `ESC intermediates final` sequence at the start of
+/// `bytes`, or `None` when it is incomplete or unusual.
+#[inline]
+fn esc_len(bytes: &[u8]) -> Option<usize> {
+    let mut i = 1;
+    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(byte) if (0x30..=0x7e).contains(byte) => Some(i + 1),
+        _ => None,
+    }
+}
+
 fn ends_in_ground(bytes: &[u8], closed_strings: bool) -> bool {
     let Some(pos) = memchr::memrchr(0x1b, bytes) else {
         return true;
@@ -1803,6 +1978,9 @@ pub struct Terminal {
     /// middle of a sequence that started in the previous chunk. Skip the
     /// cursor-addressing shortcut for the next chunk as well.
     pause_fast: bool,
+    /// Everything handed to the parser so far left it in the ground state,
+    /// so plain text can be written without running its state machine.
+    ground: bool,
 }
 
 /// Splits APC strings (`ESC _ ... ESC \`) out of the byte stream. Everything
@@ -1829,6 +2007,7 @@ impl Terminal {
             string_open: false,
             string_bel: false,
             pause_fast: false,
+            ground: true,
         }
     }
 
@@ -1851,6 +2030,12 @@ impl Terminal {
 
         let mut start = 0;
         let mut i = 0;
+        // Feeding `bytes[start..i]` to the parser now would leave it in the
+        // ground state. Complete sequences are not fed one by one: they wait
+        // in `start..i` until plain text worth the shortcut follows.
+        let mut clean = self.ground;
+        // Start of the trailing text when the chunk ends without an escape.
+        let mut tail_text = None;
         while i < bytes.len() {
             if self.apc.in_apc {
                 if bytes[i] == 0x1b {
@@ -1899,18 +2084,21 @@ impl Terminal {
                         i = end;
                         start = end;
                         self.string_open = false;
+                        clean = true;
                     }
                     Some((_, true)) => {
                         // An escape aborts the string and starts a new
                         // sequence; hand the rest to the parser so its state
                         // stays in sync.
                         self.string_open = false;
+                        clean = false;
                         self.parser.advance(&mut self.state, &bytes[start..]);
                         start = bytes.len();
                         i = bytes.len();
                     }
                     None => {
                         // The string continues in the next chunk.
+                        clean = false;
                         self.parser.advance(&mut self.state, &bytes[start..]);
                         start = bytes.len();
                         i = bytes.len();
@@ -1919,10 +2107,41 @@ impl Terminal {
                 continue;
             }
 
-            let Some(offset) = memchr::memchr(0x1b, &bytes[i..]) else {
+            let end = memchr::memchr(0x1b, &bytes[i..]).map_or(bytes.len(), |offset| i + offset);
+            if clean && end - i >= MIN_PLAIN_RUN {
+                // Plain text between escapes is the bulk of most output. The
+                // parser would only print and execute it, so do that here and
+                // write printable ASCII to the grid in whole runs. Short runs
+                // stay with the parser, where batching the sequences around
+                // them is cheaper than splitting its input.
+                if start < i {
+                    self.parser.advance(&mut self.state, &bytes[start..i]);
+                }
+                let used = self.state.ground_text(&bytes[i..end], end < bytes.len());
+                i += used;
+                start = i;
+                if i < end {
+                    // A UTF-8 sequence is cut off by the end of the chunk. The
+                    // parser keeps the partial character for the next one.
+                    self.parser.advance(&mut self.state, &bytes[i..end]);
+                    clean = false;
+                    start = end;
+                    i = end;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                continue;
+            }
+            if end == bytes.len() {
+                tail_text = Some(i);
                 break;
-            };
-            i += offset;
+            }
+            if clean && ends_in_partial_utf8(&bytes[i..end]) {
+                clean = false;
+            }
+
+            i = end;
             match bytes.get(i + 1) {
                 Some(b'_') => {
                     if start < i {
@@ -1956,10 +2175,34 @@ impl Terminal {
                         i += len;
                         start = i;
                     } else {
-                        i += 2;
+                        let next = next_escape(bytes, i);
+                        // A complete CSI sequence returns the parser to the
+                        // ground state, so the text after it can take the
+                        // shortcut again. Only worth checking when a long
+                        // enough run of text can follow it.
+                        if next - i >= SCAN_GAP
+                            && let Some(len) = csi_len(&bytes[i..next])
+                        {
+                            i += len;
+                            clean = true;
+                        } else {
+                            clean = false;
+                            i = next;
+                        }
                     }
                 }
-                Some(_) => i += 1,
+                Some(_) => {
+                    let next = next_escape(bytes, i);
+                    if next - i >= SCAN_GAP
+                        && let Some(len) = esc_len(&bytes[i..next])
+                    {
+                        i += len;
+                        clean = true;
+                    } else {
+                        clean = false;
+                        i = next;
+                    }
+                }
                 None => {
                     // The escape continues in the next chunk.
                     if start < i {
@@ -1974,6 +2217,10 @@ impl Terminal {
         if start < bytes.len() {
             self.parser.advance(&mut self.state, &bytes[start..]);
         }
+        self.ground = match tail_text {
+            Some(text) => clean && !ends_in_partial_utf8(&bytes[text..]),
+            None => clean,
+        };
         self.state.flush_pending();
         self.state.flush_written();
         // A chunk can end in the middle of a sequence. The parser keeps its
