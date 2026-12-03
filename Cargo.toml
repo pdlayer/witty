@@ -14,8 +14,9 @@ license = "MPL-2.0"
 rust-version = "1.88"
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+# Thin LTO with the default codegen units: fat LTO with a single unit cost
+# cursor_motion ~10% and unicode ~10% in vtebench.
+lto = "thin"
 panic = "abort"
 
 [workspace.dependencies]
