@@ -69,6 +69,9 @@ use witty_font::{ATLAS_SIZE, Atlas, DirtyRect};
 /// avoids allocating a second full-size atlas (64 MiB at 4096²).
 const ATLAS_STAGING_BYTES: usize = 8 * 1024 * 1024;
 
+/// Largest dirty atlas region copied inside the frame's own command buffer.
+const INLINE_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+
 #[repr(C)]
 #[derive(Clone, Copy, BufferContents, Vertex)]
 struct TextVertex {
@@ -103,6 +106,10 @@ pub struct GpuRenderer {
     vertices: Vec<TextVertex>,
     atlas_image: Arc<Image>,
     atlas_staging: Subbuffer<[u8]>,
+    /// Per-frame staging for incremental atlas uploads. Its arenas are
+    /// recycled once the frame that read them is done, so the copy can be
+    /// recorded into the frame's command buffer without waiting for the GPU.
+    upload_allocator: SubbufferAllocator,
     atlas_version: u64,
     atlas_dirty: Option<DirtyRect>,
     srgb: bool,
@@ -422,6 +429,16 @@ impl GpuRenderer {
             },
         );
 
+        let upload_allocator = SubbufferAllocator::new(
+            memory_allocator.clone(),
+            SubbufferAllocatorCreateInfo {
+                arena_size: 4 * 1024 * 1024,
+                buffer_usage: BufferUsage::TRANSFER_SRC,
+                memory_type_filter: MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+        );
+
         let mut renderer = Self {
             device: device.clone(),
             queue,
@@ -439,6 +456,7 @@ impl GpuRenderer {
             vertices: Vec::new(),
             atlas_image,
             atlas_staging,
+            upload_allocator,
             atlas_version: 0,
             atlas_dirty: None,
             srgb,
@@ -488,7 +506,12 @@ impl GpuRenderer {
             return Ok(());
         }
 
-        self.upload_atlas(atlas)?;
+        // Large regions (start-up, font change, atlas reset) still use the
+        // blocking path; small incremental ones ride along with the frame.
+        let inline_upload = self.pending_inline_upload(atlas);
+        if inline_upload.is_none() {
+            self.upload_atlas(atlas)?;
+        }
 
         let (image_index, suboptimal, acquire_future) =
             match acquire_next_image(self.swapchain.clone(), None) {
@@ -544,6 +567,41 @@ impl GpuRenderer {
             CommandBufferUsage::OneTimeSubmit,
         )?;
 
+        if let Some(rect) = inline_upload {
+            let stride = (atlas.size * 4) as usize;
+            let row_bytes = rect.width as usize * 4;
+            let start_x = (rect.x * 4) as usize;
+            let staging = self
+                .upload_allocator
+                .allocate_slice::<u8>((row_bytes * rect.height as usize) as u64)?;
+            {
+                let mut data = staging.write()?;
+                for row in 0..rect.height as usize {
+                    let src = (rect.y as usize + row) * stride + start_x;
+                    let dst = row * row_bytes;
+                    data[dst..dst + row_bytes].copy_from_slice(&atlas.data[src..src + row_bytes]);
+                }
+            }
+            let mut info = CopyBufferToImageInfo::buffer_image(staging, self.atlas_image.clone());
+            info.dst_image_layout = ImageLayout::General;
+            info.regions = vec![BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: rect.width,
+                image_subresource: ImageSubresourceLayers {
+                    aspects: ImageAspects::COLOR,
+                    mip_level: 0,
+                    array_layers: 0..1,
+                },
+                image_offset: [rect.x, rect.y, 0],
+                image_extent: [rect.width, rect.height, 1],
+                ..Default::default()
+            }]
+            .into();
+            builder.copy_buffer_to_image(info)?;
+            self.atlas_version = atlas.version;
+            self.atlas_dirty = None;
+        }
+
         builder
             .begin_render_pass(
                 RenderPassBeginInfo {
@@ -596,6 +654,11 @@ impl GpuRenderer {
             }
             Err(Validated::Error(VulkanError::OutOfDate)) => {
                 self.recreate_swapchain = true;
+                // The frame may not have run, and with it an inline atlas
+                // upload: upload the whole atlas again next time.
+                if inline_upload.is_some() {
+                    self.atlas_version = 0;
+                }
                 self.previous_frame_end = Some(sync::now(self.device.clone()).boxed());
                 self.window.request_redraw();
             }
@@ -650,6 +713,18 @@ impl GpuRenderer {
         self.viewport.extent = [extent[0] as f32, extent[1] as f32];
         self.recreate_swapchain = false;
         Ok(true)
+    }
+
+    /// The dirty atlas region to copy inside this frame's command buffer, or
+    /// `None` when nothing is pending or the region is large enough for the
+    /// blocking banded path.
+    fn pending_inline_upload(&self, atlas: &Atlas) -> Option<DirtyRect> {
+        if atlas.version == self.atlas_version || self.atlas_version == 0 {
+            return None;
+        }
+        let rect = self.atlas_dirty?;
+        let bytes = rect.width as usize * rect.height as usize * 4;
+        (rect.width > 0 && rect.height > 0 && bytes <= INLINE_UPLOAD_BYTES).then_some(rect)
     }
 
     fn upload_atlas(&mut self, atlas: &Atlas) -> Result<()> {

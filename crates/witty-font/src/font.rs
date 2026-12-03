@@ -4,7 +4,9 @@
 //! caches. It is deliberately self-contained so both the Vulkan and the
 //! software renderer can share exactly the same glyph bitmaps.
 
-use std::collections::HashMap;
+/// Font lookups hash small keys (chars, glyph ids) on every frame; FxHash
+/// is much cheaper than the default SipHash for them.
+type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
 use std::sync::Arc;
 
 use fontdb::{Database, Family, ID, Query, Stretch, Style as DbStyle, Weight};
@@ -330,7 +332,7 @@ impl FontSet {
             .unwrap_or(bold_id);
 
         let mut faces = Vec::new();
-        let mut face_ids = HashMap::new();
+        let mut face_ids = HashMap::default();
 
         let regular = load_face(&mut db, &mut faces, &mut face_ids, regular_id);
         let bold = load_face(&mut db, &mut faces, &mut face_ids, bold_id);
@@ -404,9 +406,9 @@ impl FontSet {
             italic,
             bold_italic,
             fallback_ids,
-            char_face: HashMap::new(),
-            glyph_cache: HashMap::new(),
-            shape_cache: HashMap::new(),
+            char_face: HashMap::default(),
+            glyph_cache: HashMap::default(),
+            shape_cache: HashMap::default(),
             scale_ctx: ScaleContext::new(),
             shape_ctx: ShapeContext::new(),
             atlas,

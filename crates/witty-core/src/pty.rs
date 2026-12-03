@@ -86,6 +86,9 @@ pub struct PtySession {
     writer: Option<Box<dyn Write + Send>>,
     child: Box<dyn Child + Send + Sync>,
     rx: Option<Receiver<PtyEvent>>,
+    /// Buffers handed back to the reader thread after parsing, so a flood
+    /// does not allocate a fresh `Vec` for every read.
+    recycle: mpsc::SyncSender<Vec<u8>>,
     wake_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -143,6 +146,7 @@ impl PtySession {
         // memory without limit; the reader blocks and the PTY applies
         // backpressure to the child.
         let (tx, rx) = mpsc::sync_channel(128);
+        let (recycle, spare) = mpsc::sync_channel::<Vec<u8>>(32);
         let wake_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_wake = wake_pending.clone();
         let thread = std::thread::spawn(move || {
@@ -155,7 +159,10 @@ impl PtySession {
                         break;
                     }
                     Ok(n) => {
-                        let _ = tx.send(PtyEvent::Data(buf[..n].to_vec()));
+                        let mut chunk = spare.try_recv().unwrap_or_default();
+                        chunk.clear();
+                        chunk.extend_from_slice(&buf[..n]);
+                        let _ = tx.send(PtyEvent::Data(chunk));
                         if !reader_wake.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             wake();
                         }
@@ -175,6 +182,7 @@ impl PtySession {
             writer: Some(writer),
             child,
             rx: Some(rx),
+            recycle,
             wake_pending,
             thread: Some(thread),
         })
@@ -236,6 +244,12 @@ impl PtySession {
                 pixel_height,
             })
             .map_err(|e| PtyError::Other(e.to_string()))
+    }
+
+    /// Return a parsed data buffer to the reader for reuse. Dropped when the
+    /// pool is full or the reader is gone.
+    pub fn recycle(&self, buffer: Vec<u8>) {
+        let _ = self.recycle.try_send(buffer);
     }
 
     pub fn try_recv(&self) -> Option<PtyEvent> {

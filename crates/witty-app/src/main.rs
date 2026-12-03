@@ -968,6 +968,7 @@ impl State {
                 PtyEvent::Data(data) => {
                     bytes += data.len();
                     self.term.advance(&data);
+                    pty.recycle(data);
                     received = true;
                 }
                 PtyEvent::Exit => {
