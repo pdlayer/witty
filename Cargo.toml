@@ -13,6 +13,11 @@ edition = "2024"
 license = "MPL-2.0"
 rust-version = "1.88"
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
 [workspace.dependencies]
 witty-core = { path = "crates/witty-core" }
 witty-font = { path = "crates/witty-font" }

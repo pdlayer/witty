@@ -181,6 +181,8 @@ pub struct TerminalState {
     keyboard: [Vec<u16>; 2],
     pub responses: Vec<Vec<u8>>,
     pub bell: bool,
+    /// Reused buffer for rows a newline scrolls out of the screen.
+    scrolled_rows: Vec<GridRow>,
     pub dirty: bool,
     pub clipboard: Option<String>,
     /// Counts the times the client placed the cursor explicitly (CUP/HVP and
@@ -224,6 +226,7 @@ impl TerminalState {
             keyboard: [Vec::new(), Vec::new()],
             responses: Vec::new(),
             bell: false,
+            scrolled_rows: Vec::new(),
             dirty: true,
             clipboard: None,
             cursor_positioned: 0,
@@ -490,9 +493,7 @@ impl TerminalState {
             self.grid_mut().cursor.x = 0;
         }
         for _ in 0..rows {
-            let pen = self.pen;
-            let removed = self.grid_mut().linefeed(pen);
-            self.push_scrollback(removed);
+            self.linefeed();
         }
         let grid = self.grid_mut();
         grid.cursor.x = (grid.cursor.x + cols).min(grid.cols.saturating_sub(1));
@@ -507,21 +508,38 @@ impl TerminalState {
         std::mem::take(&mut self.bell)
     }
 
-    fn push_scrollback(&mut self, rows: Vec<GridRow>) {
+    /// Line feed on the active grid, with no allocation when it scrolls.
+    #[inline]
+    fn linefeed(&mut self) {
+        let pen = self.pen;
+        let mut rows = std::mem::take(&mut self.scrolled_rows);
+        self.grid_mut().linefeed_into(pen, &mut rows);
+        if !rows.is_empty() {
+            self.push_scrollback_rows(&mut rows);
+        }
+        self.scrolled_rows = rows;
+    }
+
+    fn push_scrollback(&mut self, mut rows: Vec<GridRow>) {
+        self.push_scrollback_rows(&mut rows);
+    }
+
+    /// Move `rows` into the scrollback, leaving the buffer empty for reuse.
+    fn push_scrollback_rows(&mut self, rows: &mut Vec<GridRow>) {
         if rows.is_empty() {
             return;
         }
         // The alternate screen has no scrollback; recycle those rows instead
         // of leaking alternate-screen contents into history.
         if self.alt_active || self.scrollback_limit == 0 {
-            for row in rows {
+            for row in rows.drain(..) {
                 self.grid_mut().recycle_row(row);
             }
             self.scroll_offset = 0;
             return;
         }
         let pushed = rows.len();
-        for row in rows {
+        for row in rows.drain(..) {
             self.push_history_row(row);
         }
         if self.scroll_offset > 0 {
@@ -1545,9 +1563,7 @@ impl Perform for TerminalState {
             0x08 => self.grid_mut().backspace(),
             0x09 => self.grid_mut().tab(),
             0x0A..=0x0C => {
-                let pen = self.pen;
-                let removed = self.grid_mut().linefeed(pen);
-                self.push_scrollback(removed);
+                self.linefeed();
             }
             0x0D => self.grid_mut().carriage_return(),
             0x0E => self.active_charset = 1,
@@ -1588,15 +1604,11 @@ impl Perform for TerminalState {
             }
             b'8' => self.grid_mut().restore_cursor(),
             b'D' => {
-                let pen = self.pen;
-                let removed = self.grid_mut().linefeed(pen);
-                self.push_scrollback(removed);
+                self.linefeed();
             }
             b'E' => {
                 self.grid_mut().carriage_return();
-                let pen = self.pen;
-                let removed = self.grid_mut().linefeed(pen);
-                self.push_scrollback(removed);
+                self.linefeed();
             }
             b'M' => {
                 let pen = self.pen;

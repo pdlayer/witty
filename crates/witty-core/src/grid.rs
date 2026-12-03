@@ -1,5 +1,6 @@
 //! The visible character grid: cells, cursor, scrolling and erase operations.
 
+use std::collections::VecDeque;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
@@ -237,7 +238,9 @@ impl GridRow {
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
-    cells: Vec<GridRow>,
+    /// Screen rows. A deque makes a full-screen scroll a pop at the front
+    /// and a push at the back instead of shifting every row pointer.
+    cells: VecDeque<GridRow>,
     pub cursor: Cursor,
     pub saved_cursor: Cursor,
     pub scroll_top: usize,
@@ -298,7 +301,7 @@ impl Grid {
         }
         self.cols = cols;
         self.rows = rows;
-        self.cells = cells;
+        self.cells = VecDeque::from(cells);
         self.cursor.x = self.cursor.x.min(cols - 1);
         self.cursor.y = self.cursor.y.min(rows - 1);
         self.saved_cursor.x = self.saved_cursor.x.min(cols - 1);
@@ -533,12 +536,19 @@ impl Grid {
     }
 
     pub fn linefeed(&mut self, pen: Pen) -> Vec<GridRow> {
+        let mut removed = Vec::new();
+        self.linefeed_into(pen, &mut removed);
+        removed
+    }
+
+    /// [`Self::linefeed`] that appends scrolled-out rows to `removed`.
+    #[inline]
+    pub fn linefeed_into(&mut self, pen: Pen, removed: &mut Vec<GridRow>) {
         self.wrap_pending = false;
         if self.cursor.y >= self.scroll_bottom {
-            self.scroll_up(1, pen)
+            self.scroll_up_into(1, pen, removed);
         } else {
             self.cursor.y += 1;
-            Vec::new()
         }
     }
 
@@ -596,24 +606,39 @@ impl Grid {
 
     /// Scroll the scroll region up, returning rows that left the full screen.
     pub fn scroll_up(&mut self, n: usize, pen: Pen) -> Vec<GridRow> {
+        let mut removed = Vec::new();
+        self.scroll_up_into(n, pen, &mut removed);
+        removed
+    }
+
+    /// Scroll the scroll region up and append the rows that left the full
+    /// screen to `removed`. Reusing the caller's buffer keeps the newline hot
+    /// path free of allocations.
+    pub fn scroll_up_into(&mut self, n: usize, pen: Pen, removed: &mut Vec<GridRow>) {
         let region = self.scroll_bottom.saturating_sub(self.scroll_top) + 1;
         let n = n.min(region);
         if n == 0 {
-            return Vec::new();
+            return;
         }
         let full_screen = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
-        let mut removed = Vec::with_capacity(if full_screen { n } else { 0 });
-        for _ in 0..n {
-            let row = self.cells.remove(self.scroll_top);
-            if full_screen {
+        if full_screen {
+            for _ in 0..n {
+                let Some(row) = self.cells.pop_front() else {
+                    break;
+                };
                 removed.push(row);
-            } else {
+                let blank = self.blank_row(pen);
+                self.cells.push_back(blank);
+            }
+            return;
+        }
+        for _ in 0..n {
+            if let Some(row) = self.cells.remove(self.scroll_top) {
                 self.recycle_row(row);
             }
             let blank = self.blank_row(pen);
             self.cells.insert(self.scroll_bottom, blank);
         }
-        removed
     }
 
     pub fn scroll_down(&mut self, n: usize, pen: Pen) {
@@ -623,8 +648,9 @@ impl Grid {
             return;
         }
         for _ in 0..n {
-            let row = self.cells.remove(self.scroll_bottom);
-            self.recycle_row(row);
+            if let Some(row) = self.cells.remove(self.scroll_bottom) {
+                self.recycle_row(row);
+            }
             let blank = self.blank_row(pen);
             self.cells.insert(self.scroll_top, blank);
         }
@@ -667,7 +693,7 @@ impl Grid {
             }
             if self.wrap_pending {
                 if self.auto_wrap {
-                    removed.extend(self.linefeed(pen));
+                    self.linefeed_into(pen, &mut removed);
                     self.cursor.x = 0;
                     self.wrap_pending = false;
                 } else {
@@ -736,7 +762,7 @@ impl Grid {
         }
         if self.wrap_pending {
             if self.auto_wrap {
-                removed.extend(self.linefeed(pen));
+                self.linefeed_into(pen, removed);
                 self.cursor.x = 0;
                 self.wrap_pending = false;
             } else {
@@ -782,13 +808,13 @@ impl Grid {
         let mut removed = Vec::new();
         if self.wrap_pending {
             if self.auto_wrap {
-                removed.extend(self.linefeed(pen));
+                self.linefeed_into(pen, &mut removed);
                 self.cursor.x = 0;
             }
             self.wrap_pending = false;
         }
         if width == 2 && self.cursor.x + 1 >= self.cols && self.auto_wrap {
-            removed.extend(self.linefeed(pen));
+            self.linefeed_into(pen, &mut removed);
             self.cursor.x = 0;
         }
         if self.insert_mode {
