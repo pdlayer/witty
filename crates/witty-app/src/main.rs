@@ -87,12 +87,33 @@ const ERASE_STREAK_WINDOW: Duration = Duration::from_millis(650);
 /// Minimum erased characters (in one shot or a streak) before dust triggers.
 const ERASE_DUST_THRESHOLD: usize = 4;
 
+/// Which side of the cursor an erase key removes characters from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EraseDirection {
+    /// Backspace, Ctrl+W, Ctrl+U, Ctrl+H: erases to the left of the cursor.
+    Backward,
+    /// Delete: erases a single character at the cursor.
+    ForwardChar,
+    /// Ctrl+K, Alt+D: erases multiple characters to the right of the cursor.
+    ForwardBulk,
+}
+
+/// Snapshot of a single cell captured before an erase key is sent.
+#[derive(Clone, Copy, Debug)]
+struct EraseCell {
+    ch: char,
+    color: [u8; 3],
+    dim: bool,
+}
+
 /// Snapshot of the cursor's row taken right before an erase key is sent.
 #[derive(Clone, Debug)]
 struct PendingErase {
     at: Instant,
     row: usize,
-    cells: Vec<(char, [u8; 3])>,
+    cursor_col: usize,
+    direction: EraseDirection,
+    cells: Vec<EraseCell>,
 }
 
 /// How often `--perf` prints a window of measurements.
@@ -1218,31 +1239,44 @@ impl State {
         if state.alt_active || state.scroll_offset != 0 || modifiers.super_key() {
             return None;
         }
-        let is_erase = match &event.logical_key {
-            Key::Named(NamedKey::Backspace | NamedKey::Delete) => true,
+        let direction = match &event.logical_key {
+            Key::Named(NamedKey::Backspace) => Some(EraseDirection::Backward),
+            Key::Named(NamedKey::Delete) => Some(EraseDirection::ForwardChar),
             Key::Character(s) if modifiers.control_key() && !modifiers.alt_key() => {
-                matches!(s.as_str(), "w" | "W" | "u" | "U" | "k" | "K" | "h" | "H")
+                match s.as_str() {
+                    "w" | "W" | "u" | "U" | "h" | "H" => Some(EraseDirection::Backward),
+                    "k" | "K" => Some(EraseDirection::ForwardBulk),
+                    _ => None,
+                }
             }
             Key::Character(s) if modifiers.alt_key() && !modifiers.control_key() => {
-                matches!(s.as_str(), "d" | "D")
+                match s.as_str() {
+                    "d" | "D" => Some(EraseDirection::ForwardBulk),
+                    _ => None,
+                }
             }
-            _ => false,
+            _ => None,
         };
-        if !is_erase {
-            return None;
-        }
+        let direction = direction?;
         let grid = state.active_grid();
         let row = grid.cursor.y.min(grid.rows.saturating_sub(1));
+        let cursor_col = grid.cursor.x.min(grid.cols);
         let palette = &state.palette;
         let cells = (0..grid.cols)
             .map(|col| {
                 let cell = grid.cell(col, row);
-                (cell.ch, palette.resolve_fg(cell.fg))
+                EraseCell {
+                    ch: cell.ch,
+                    color: palette.resolve_fg(cell.fg),
+                    dim: cell.attrs.dim,
+                }
             })
             .collect();
         Some(PendingErase {
             at: Instant::now(),
             row,
+            cursor_col,
+            direction,
             cells,
         })
     }
@@ -1266,18 +1300,20 @@ impl State {
             self.pending_erase = None;
             return;
         }
-        let erased: Vec<(usize, [u8; 3])> = pending
-            .cells
-            .iter()
-            .enumerate()
-            .filter_map(|(col, &(before_ch, color))| {
-                if before_ch == ' ' || before_ch == '\0' || col >= grid.cols {
-                    return None;
-                }
-                let after_ch = grid.cell(col, pending.row).ch;
-                (after_ch == ' ' || after_ch == '\0').then_some((col, color))
-            })
+        let after_row = grid.cursor.y.min(grid.rows.saturating_sub(1));
+        let after_col = grid.cursor.x.min(grid.cols);
+        let after_chars: Vec<char> = (0..grid.cols)
+            .map(|col| grid.cell(col, pending.row).ch)
             .collect();
+        let erased = collect_erased_cells(
+            pending.direction,
+            pending.row,
+            pending.cursor_col,
+            after_row,
+            after_col,
+            &pending.cells,
+            &after_chars,
+        );
         if erased.is_empty() {
             return;
         }
@@ -2433,6 +2469,75 @@ impl State {
     }
 }
 
+fn collect_erased_cells(
+    direction: EraseDirection,
+    before_row: usize,
+    before_col: usize,
+    after_row: usize,
+    after_col: usize,
+    before: &[EraseCell],
+    after: &[char],
+) -> Vec<(usize, [u8; 3])> {
+    let is_blank = |ch: char| ch == ' ' || ch == '\0';
+    match direction {
+        EraseDirection::Backward => {
+            if after_row == before_row && after_col < before_col {
+                // Only characters between the new and old cursor positions were
+                // erased. Anything to the right of `before_col` (such as shell
+                // autosuggestions) is ignored, and a new autosuggestion painted
+                // at `after_col..before_col` does not hide the erased text.
+                let end = before_col.min(before.len());
+                (after_col.min(end)..end)
+                    .filter_map(|col| {
+                        let cell = before[col];
+                        (!is_blank(cell.ch)).then_some((col, cell.color))
+                    })
+                    .collect()
+            } else if after_row < before_row {
+                // Wrapped command line stepped back onto the previous row.
+                let end = before_col.min(before.len()).min(after.len());
+                (0..end)
+                    .filter_map(|col| {
+                        let cell = before[col];
+                        (!is_blank(cell.ch) && is_blank(after[col])).then_some((col, cell.color))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        EraseDirection::ForwardChar => {
+            let start = before_col.min(before.len()).min(after.len());
+            let end = before.len().min(after.len());
+            let erased: Vec<(usize, [u8; 3])> = (start..end)
+                .filter_map(|col| {
+                    let cell = before[col];
+                    (!cell.dim && !is_blank(cell.ch) && is_blank(after[col]))
+                        .then_some((col, cell.color))
+                })
+                .collect();
+            // A single Delete removes at most one character; multiple cells
+            // disappearing at once means the shell cleared an autosuggestion.
+            if erased.len() == 1 {
+                erased
+            } else {
+                Vec::new()
+            }
+        }
+        EraseDirection::ForwardBulk => {
+            let start = before_col.min(before.len()).min(after.len());
+            let end = before.len().min(after.len());
+            (start..end)
+                .filter_map(|col| {
+                    let cell = before[col];
+                    (!cell.dim && !is_blank(cell.ch) && is_blank(after[col]))
+                        .then_some((col, cell.color))
+                })
+                .collect()
+        }
+    }
+}
+
 fn resolve_reloaded_font_size(current_size: f32, old_base: f32, new_base: f32) -> f32 {
     if (new_base - old_base).abs() >= f32::EPSILON {
         new_base
@@ -3253,5 +3358,73 @@ mod tests {
         assert_eq!(super::resolve_reloaded_font_size(18.0, 14.0, 14.0), 18.0);
         // Config font.size explicitly changed to 16; adopt the new size.
         assert_eq!(super::resolve_reloaded_font_size(18.0, 14.0, 16.0), 16.0);
+    }
+
+    #[test]
+    fn backward_erase_ignores_shell_autosuggestion_to_the_right() {
+        let make_cells = |s: &str| -> Vec<super::EraseCell> {
+            s.chars()
+                .map(|ch| super::EraseCell {
+                    ch,
+                    color: [200, 200, 200],
+                    dim: false,
+                })
+                .collect()
+        };
+
+        // "$ cargo bu" + autosuggestion "ild --release" (cursor at col 10).
+        let before = make_cells("$ cargo build --release");
+        // Backspace deletes 'u' and shell clears the autosuggestion.
+        let after: Vec<char> = "$ cargo b              ".chars().collect();
+        let erased = super::collect_erased_cells(
+            super::EraseDirection::Backward,
+            0,
+            10,
+            0,
+            9,
+            &before,
+            &after,
+        );
+        assert_eq!(erased.len(), 1);
+        assert_eq!(erased[0].0, 9);
+
+        // Ctrl+W deletes "bu" (cols 8..10) and shell immediately draws a new
+        // autosuggestion right at col 8.
+        let after_new_suggestion: Vec<char> = "$ cargo test --all     ".chars().collect();
+        let erased = super::collect_erased_cells(
+            super::EraseDirection::Backward,
+            0,
+            10,
+            0,
+            8,
+            &before,
+            &after_new_suggestion,
+        );
+        let cols: Vec<usize> = erased.into_iter().map(|(c, _)| c).collect();
+        assert_eq!(cols, vec![8, 9]);
+    }
+
+    #[test]
+    fn delete_key_does_not_dust_cleared_autosuggestion() {
+        let before: Vec<super::EraseCell> = "$ git checkout -- main"
+            .chars()
+            .map(|ch| super::EraseCell {
+                ch,
+                color: [120, 120, 120],
+                dim: false,
+            })
+            .collect();
+        // Cursor at col 6, pressing Delete causes a multi-char suggestion to vanish.
+        let after: Vec<char> = "$ git                 ".chars().collect();
+        let erased = super::collect_erased_cells(
+            super::EraseDirection::ForwardChar,
+            0,
+            6,
+            0,
+            6,
+            &before,
+            &after,
+        );
+        assert!(erased.is_empty());
     }
 }
