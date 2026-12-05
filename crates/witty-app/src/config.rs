@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use witty_core::color::{Palette, parse_color};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub font: FontSettings,
@@ -61,7 +61,7 @@ impl RendererChoice {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FontSettings {
     /// Family name, or `null` for the system monospace font.
@@ -72,7 +72,7 @@ pub struct FontSettings {
     pub ligatures: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowSettings {
     pub width: u32,
@@ -82,7 +82,7 @@ pub struct WindowSettings {
     pub decorations: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColorSettings {
     pub foreground: String,
@@ -165,19 +165,25 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match json5::from_str::<Self>(&text) {
-                Ok(config) => config.sanitized(),
-                Err(error) => {
-                    tracing::warn!(%error, path = %path.display(), "failed to parse config, using defaults");
-                    Self::default()
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+        match Self::try_load(path) {
+            Ok(config) => config,
             Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "failed to read config, using defaults");
+                tracing::warn!(%error, path = %path.display(), "failed to load config, using defaults");
                 Self::default()
             }
+        }
+    }
+
+    /// Load and sanitize the config, returning an error instead of falling back
+    /// to defaults when the file exists but cannot be read or parsed.
+    pub fn try_load(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let config: Self = json5::from_str(&text)?;
+                Ok(config.sanitized())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -186,7 +192,20 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text + "\n")
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.jsonc");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        if let Err(error) = std::fs::write(&tmp_path, text + "\n") {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -343,5 +362,28 @@ mod tests {
         assert_eq!(palette.cursor, [0xab, 0xcd, 0xef]);
         assert_eq!(palette.selection, [0x10, 0x20, 0x30]);
         assert_eq!(palette.ansi[3], [255, 0, 0]);
+    }
+
+    #[test]
+    fn try_load_errors_on_invalid_jsonc_and_defaults_when_missing() {
+        let dir = std::env::temp_dir().join(format!("witty-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.jsonc");
+
+        // Missing file yields defaults.
+        let missing = Config::try_load(&path).unwrap();
+        assert_eq!(missing, Config::default());
+
+        // Atomic save + reload round-trip.
+        let mut saved = Config::default();
+        saved.font.size = 18.0;
+        saved.save(&path).unwrap();
+        assert_eq!(Config::try_load(&path).unwrap().font.size, 18.0);
+
+        // Broken syntax returns Err so hot-reload keeps the previous config.
+        std::fs::write(&path, "{ font: { size: ").unwrap();
+        assert!(Config::try_load(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,8 @@
 
 mod config;
 mod config_tui;
+#[cfg(target_os = "linux")]
+mod config_watch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod dnd;
 mod input;
@@ -208,6 +210,8 @@ enum SelectMode {
 #[derive(Debug)]
 enum UserEvent {
     Wake,
+    /// Configuration file on disk changed and should be reloaded.
+    ConfigChanged,
     /// A drag operation entered or left the window.
     DragHover(bool),
     /// Files were dropped onto the window by the Wayland drag-and-drop
@@ -436,6 +440,9 @@ impl ApplicationHandler<UserEvent> for App {
                 state.pty_activity = true;
                 state.drain_pty();
             }
+            UserEvent::ConfigChanged => {
+                state.reload_config();
+            }
             UserEvent::DragHover(hover) => {
                 state.window.set_cursor(if hover {
                     CursorIcon::Copy
@@ -635,8 +642,9 @@ struct State {
     config: Config,
     /// Font size from the config; `Ctrl+Shift+0` returns to it.
     base_font_size: f32,
-    #[allow(dead_code)]
     config_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    _config_watcher: Option<config_watch::ConfigWatcher>,
     fonts: FontSet,
     frame_builder: FrameBuilder,
     renderer: Renderer,
@@ -770,6 +778,14 @@ impl State {
         #[cfg(all(unix, not(target_os = "macos")))]
         let dnd = create_dnd(&window, event_loop, proxy.clone());
 
+        #[cfg(target_os = "linux")]
+        let _config_watcher = {
+            let watch_proxy = proxy.clone();
+            config_watch::ConfigWatcher::start(config_path.clone(), move || {
+                let _ = watch_proxy.send_event(UserEvent::ConfigChanged);
+            })
+        };
+
         let pty = PtySession::spawn(
             &program,
             &args,
@@ -808,6 +824,8 @@ impl State {
             window,
             config,
             config_path,
+            #[cfg(target_os = "linux")]
+            _config_watcher,
             fonts,
             frame_builder: FrameBuilder::new(),
             renderer,
@@ -945,6 +963,102 @@ impl State {
             }
             Err(error) => warn!("failed to rebuild fonts: {error:#}"),
         }
+    }
+
+    fn reload_config(&mut self) {
+        let mut next = match Config::try_load(&self.config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                warn!(
+                    %error,
+                    path = %self.config_path.display(),
+                    "failed to reload config, keeping current settings"
+                );
+                return;
+            }
+        };
+
+        let new_base_font_size = next.font.size;
+        next.font.size = resolve_reloaded_font_size(
+            self.config.font.size,
+            self.base_font_size,
+            new_base_font_size,
+        );
+
+        if next == self.config && (new_base_font_size - self.base_font_size).abs() < f32::EPSILON {
+            return;
+        }
+
+        self.base_font_size = new_base_font_size;
+
+        if next.shell != self.config.shell
+            || next.renderer != self.config.renderer
+            || next.window.width != self.config.window.width
+            || next.window.height != self.config.window.height
+        {
+            info!(
+                "config changes to shell, renderer, or initial window size take effect after restart"
+            );
+        }
+
+        let fonts_changed = next.font != self.config.font;
+        let layout_changed = next.window.padding != self.config.window.padding
+            || next.window.decorations != self.config.window.decorations;
+        let colors_changed = next.colors != self.config.colors;
+        let scrollback_changed = next.scrollback != self.config.scrollback;
+        let blink_changed = next.cursor_blink != self.config.cursor_blink;
+        let trail_disabled = next.cursor_trail == 0 && self.config.cursor_trail != 0;
+        let dust_disabled = !next.erase_dust && self.config.erase_dust;
+        let bloom_disabled = !next.copy_bloom && self.config.copy_bloom;
+        let smooth_scroll_disabled = !next.smooth_scroll && self.config.smooth_scroll;
+
+        self.config = next;
+
+        if colors_changed {
+            let palette = self.config.palette();
+            let state = self.term.state_mut();
+            state.palette = palette;
+            state.dirty = true;
+        }
+        if scrollback_changed {
+            self.term
+                .state_mut()
+                .set_scrollback_limit(self.config.scrollback);
+        }
+        if blink_changed {
+            self.blink_on = true;
+            self.next_blink = Instant::now() + BLINK_INTERVAL;
+        }
+        if trail_disabled {
+            self.trail.reset();
+        }
+        if dust_disabled {
+            self.dust.clear();
+            self.pending_erase = None;
+        }
+        if bloom_disabled {
+            self.copy_flash = None;
+        }
+        if smooth_scroll_disabled {
+            self.scroll_offset_px = 0.0;
+        }
+        if !self.config.window.decorations {
+            self.hover_titlebar = None;
+        }
+
+        if fonts_changed {
+            self.rebuild_fonts();
+        } else if layout_changed {
+            let scale = self.window.scale_factor() as f32;
+            self.padding = self.config.window.padding as f32 * scale;
+            self.last_size = PhysicalSize::new(0, 0);
+            self.resize(self.window.inner_size());
+            self.window.request_redraw();
+        } else {
+            self.window.request_redraw();
+        }
+
+        info!(path = %self.config_path.display(), "config reloaded");
     }
 
     fn drain_pty(&mut self) -> bool {
@@ -2319,6 +2433,14 @@ impl State {
     }
 }
 
+fn resolve_reloaded_font_size(current_size: f32, old_base: f32, new_base: f32) -> f32 {
+    if (new_base - old_base).abs() >= f32::EPSILON {
+        new_base
+    } else {
+        current_size
+    }
+}
+
 fn build_fonts(config: &Config, scale: f32) -> Result<FontSet> {
     FontSet::new(&FontConfig {
         family: config.font.family.clone(),
@@ -3123,5 +3245,13 @@ mod tests {
         let samples = (1..=100).map(Duration::from_millis).collect();
         assert_eq!(percentiles(samples), (51_000, 99_000));
         assert_eq!(percentiles(Vec::new()), (0, 0));
+    }
+
+    #[test]
+    fn reload_preserves_manual_zoom_unless_config_size_changed() {
+        // User zoomed from 14 to 18; config reload without font.size change keeps 18.
+        assert_eq!(super::resolve_reloaded_font_size(18.0, 14.0, 14.0), 18.0);
+        // Config font.size explicitly changed to 16; adopt the new size.
+        assert_eq!(super::resolve_reloaded_font_size(18.0, 14.0, 16.0), 16.0);
     }
 }

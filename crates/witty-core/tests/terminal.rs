@@ -1004,3 +1004,22 @@ fn sgr_underline_styles_and_colours() {
     assert_eq!(cell(2).attrs.underline, UnderlineStyle::None);
     assert_eq!(cell(3).attrs.underline_color, Color::Default);
 }
+
+#[test]
+fn shrinking_scrollback_limit_trims_history_and_marks() {
+    let mut term = Terminal::new(10, 2, 100);
+    term.advance(b"\x1b]133;A\x1b\\line0\r\nline1\r\nline2\r\nline3\r\n\x1b]133;A\x1b\\line4\r\nline5");
+    assert_eq!(term.state().history_len(), 4);
+    assert_eq!(term.state().prompt_marks().len(), 2);
+
+    term.state_mut().scroll_up_view(4);
+    assert_eq!(term.state().scroll_offset, 4);
+
+    term.state_mut().set_scrollback_limit(2);
+    assert_eq!(term.state().history_len(), 2);
+    assert_eq!(term.state().scroll_offset, 2);
+    // The mark on row 0 was trimmed; the mark on row 4 shifted down by 2 to row 2.
+    let marks = term.state().prompt_marks();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].row, 2);
+}

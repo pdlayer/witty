@@ -300,6 +300,32 @@ impl TerminalState {
         self.scroll_offset = 0;
     }
 
+    /// Update the scrollback capacity, trimming oldest rows if the new limit is
+    /// smaller than the current history length.
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback_limit = limit;
+        let trimmed = self.scrollback.len().saturating_sub(limit);
+        if trimmed == 0 {
+            return;
+        }
+        for _ in 0..trimmed {
+            self.graphics.trim_history();
+            if let Some(HistoryRow::Cells(old_cells)) = self.scrollback.pop_front() {
+                self.main.recycle_row(GridRow {
+                    cells: old_cells,
+                    plain: false,
+                });
+            }
+        }
+        let trimmed_i64 = trimmed as i64;
+        self.marks.retain(|mark| mark.row >= trimmed_i64);
+        for mark in &mut self.marks {
+            mark.row -= trimmed_i64;
+        }
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+        self.dirty = true;
+    }
+
     /// Number of rows currently held in scrollback.
     pub fn history_len(&self) -> usize {
         self.scrollback.len()
