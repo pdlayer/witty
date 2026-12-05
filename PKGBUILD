@@ -6,7 +6,7 @@
 # `source=()` with the release tarball and its checksum.
 
 pkgname=witty
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="A GPU-rendered terminal emulator for Linux"
 arch=('x86_64' 'aarch64')
