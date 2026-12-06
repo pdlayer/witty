@@ -18,6 +18,7 @@ use swash::{FontRef, GlyphId};
 use thiserror::Error;
 
 use crate::atlas::{Atlas, DirtyRect};
+use crate::embolden::Emboldener;
 
 #[derive(Debug, Error)]
 pub enum FontError {
@@ -249,6 +250,7 @@ pub struct FontSet {
     /// invalidated by an overflow reset.
     shape_cache: HashMap<TextStyle, HashMap<String, Arc<Vec<ShapedGlyph>>>>,
     scale_ctx: ScaleContext,
+    emboldener: Emboldener,
     shape_ctx: ShapeContext,
     atlas: Atlas,
     px: f32,
@@ -410,6 +412,7 @@ impl FontSet {
             glyph_cache: HashMap::default(),
             shape_cache: HashMap::default(),
             scale_ctx: ScaleContext::new(),
+            emboldener: Emboldener::default(),
             shape_ctx: ShapeContext::new(),
             atlas,
             px,
@@ -547,16 +550,25 @@ impl FontSet {
                 .size(self.px)
                 .hint(hinted)
                 .build();
-            let mut render = Render::new(&[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-                Source::Outline,
-            ]);
-            render.format(Format::Alpha);
             if synthetic_bold {
-                render.embolden((self.px * 0.035).max(0.3));
+                Render::new(&[
+                    Source::ColorOutline(0),
+                    Source::ColorBitmap(StrikeWith::BestFit),
+                ])
+                .render(&mut scaler, glyph_id)
+                .or_else(|| {
+                    self.emboldener
+                        .render(&mut scaler, glyph_id, (self.px * 0.035).max(0.3))
+                })
+            } else {
+                let mut render = Render::new(&[
+                    Source::ColorOutline(0),
+                    Source::ColorBitmap(StrikeWith::BestFit),
+                    Source::Outline,
+                ]);
+                render.format(Format::Alpha);
+                render.render(&mut scaler, glyph_id)
             }
-            render.render(&mut scaler, glyph_id)
         };
 
         let image = image?;
