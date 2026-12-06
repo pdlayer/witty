@@ -622,8 +622,10 @@ impl TerminalState {
                 self.main.saved_cursor = self.main.cursor;
             }
             self.alt.reset();
-            // The alternate screen starts empty, so its images go with it.
+            // The alternate screen starts empty, so its images and keyboard
+            // protocol stack go with it.
             self.graphics.retain_placements(|p| p.screen != Screen::Alt);
+            self.keyboard[1].clear();
             self.alt_active = true;
             self.scroll_offset = 0;
             self.dirty = true;
@@ -663,6 +665,7 @@ impl TerminalState {
         self.modes.application_cursor = false;
         self.modes.bracketed_paste = false;
         self.modes.cursor_visible = true;
+        self.keyboard[1].clear();
         self.dirty = true;
     }
 
