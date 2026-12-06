@@ -329,14 +329,16 @@ impl FrameBuilder {
                 (flash.selection.normalized(), ease, spread)
             })
         });
-        let (extra_top, extra_bottom) = if opts.scroll_offset_px > 0.0 {
-            ((opts.scroll_offset_px / metrics.height.max(1.0)).ceil() as isize, 0)
-        } else if opts.scroll_offset_px < 0.0 {
-            (0, (-opts.scroll_offset_px / metrics.height.max(1.0)).ceil() as isize)
-        } else {
-            (0, 0)
-        };
-        for y_rel in -extra_top..(grid.rows as isize + extra_bottom) {
+        let top_edge = opts.titlebar.as_ref().map_or(0.0, |tb| tb.height);
+        let row_range = visible_row_range(
+            grid.rows,
+            opts.padding[1],
+            top_edge,
+            height as f32,
+            metrics.height,
+            opts.scroll_offset_px,
+        );
+        for y_rel in row_range {
             let Some(history_row) = visible_start.checked_add_signed(y_rel) else {
                 continue;
             };
@@ -344,7 +346,7 @@ impl FrameBuilder {
                 continue;
             };
             let row_y = opts.padding[1] + y_rel as f32 * metrics.height + opts.scroll_offset_px;
-            if row_y + metrics.height < 0.0 || row_y > height as f32 {
+            if row_y + metrics.height <= top_edge || row_y >= height as f32 {
                 continue;
             }
             let screen_y = usize::try_from(y_rel).ok().filter(|&y| y < grid.rows);
@@ -1232,9 +1234,61 @@ pub fn rgba(rgb: [u8; 3]) -> [f32; 4] {
     ]
 }
 
+/// Relative row range (`y_rel`) covering every row intersecting the visible
+/// viewport, including partially visible rows in the bottom remainder and top
+/// padding during smooth scroll.
+fn visible_row_range(
+    grid_rows: usize,
+    padding_top: f32,
+    top_edge: f32,
+    viewport_height: f32,
+    cell_height: f32,
+    scroll_offset_px: f32,
+) -> std::ops::Range<isize> {
+    let cell_h = cell_height.max(1.0);
+    let y_start = if scroll_offset_px > 0.0 {
+        ((top_edge - padding_top - scroll_offset_px) / cell_h)
+            .floor()
+            .min(0.0) as isize
+    } else {
+        0
+    };
+    let y_end = ((viewport_height - padding_top - scroll_offset_px) / cell_h)
+        .ceil()
+        .max(grid_rows as f32) as isize;
+    y_start..y_end
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SETTLE_FADE, SETTLE_RISE, settle_style};
+    use super::{SETTLE_FADE, SETTLE_RISE, settle_style, visible_row_range};
+
+    #[test]
+    fn visible_row_range_keeps_partially_visible_bottom_row() {
+        // 17 grid rows fit in 400px with 38px top padding and 20px cells,
+        // leaving 22px at the bottom (row 17 is fully visible, row 18 has 2px).
+        let at_rest = visible_row_range(17, 38.0, 34.0, 400.0, 20.0, 0.0);
+        assert_eq!(at_rest, 0..19);
+
+        // Mid-scroll upward: row 18 is still visible even when scroll_offset_px
+        // has decayed below one cell height (-10px).
+        let mid_scroll = visible_row_range(17, 38.0, 34.0, 400.0, 20.0, -10.0);
+        assert!(mid_scroll.contains(&17));
+        assert!(mid_scroll.contains(&18));
+    }
+
+    #[test]
+    fn visible_row_range_includes_top_rows_in_padding_during_scroll_down() {
+        // Large top padding (20px below a 34px titlebar): at +10px scroll
+        // offset, row -2 spans y=24..44 and is half-visible below y=34.
+        let scrolling = visible_row_range(17, 54.0, 34.0, 400.0, 20.0, 10.0);
+        assert!(scrolling.contains(&-2));
+        assert!(scrolling.contains(&-1));
+
+        // At rest, row -1 does not leak into the top padding.
+        let at_rest = visible_row_range(17, 54.0, 34.0, 400.0, 20.0, 0.0);
+        assert_eq!(at_rest.start, 0);
+    }
 
     #[test]
     fn a_settling_glyph_starts_low_and_faint() {
