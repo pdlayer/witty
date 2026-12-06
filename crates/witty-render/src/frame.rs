@@ -1246,13 +1246,9 @@ fn visible_row_range(
     scroll_offset_px: f32,
 ) -> std::ops::Range<isize> {
     let cell_h = cell_height.max(1.0);
-    let y_start = if scroll_offset_px > 0.0 {
-        ((top_edge - padding_top - scroll_offset_px) / cell_h)
-            .floor()
-            .min(0.0) as isize
-    } else {
-        0
-    };
+    let y_start = ((top_edge - padding_top - scroll_offset_px) / cell_h)
+        .floor()
+        .min(0.0) as isize;
     let y_end = ((viewport_height - padding_top - scroll_offset_px) / cell_h)
         .ceil()
         .max(grid_rows as f32) as isize;
@@ -1265,10 +1261,10 @@ mod tests {
 
     #[test]
     fn visible_row_range_keeps_partially_visible_bottom_row() {
-        // 17 grid rows fit in 400px with 38px top padding and 20px cells,
-        // leaving 22px at the bottom (row 17 is fully visible, row 18 has 2px).
+        // 17 grid rows fit in 400px with 38px top padding (4px below 34px
+        // titlebar) and 20px cells, leaving 22px at the bottom.
         let at_rest = visible_row_range(17, 38.0, 34.0, 400.0, 20.0, 0.0);
-        assert_eq!(at_rest, 0..19);
+        assert_eq!(at_rest, -1..19);
 
         // Mid-scroll upward: row 18 is still visible even when scroll_offset_px
         // has decayed below one cell height (-10px).
@@ -1278,16 +1274,20 @@ mod tests {
     }
 
     #[test]
-    fn visible_row_range_includes_top_rows_in_padding_during_scroll_down() {
+    fn visible_row_range_keeps_partially_visible_top_rows() {
         // Large top padding (20px below a 34px titlebar): at +10px scroll
         // offset, row -2 spans y=24..44 and is half-visible below y=34.
-        let scrolling = visible_row_range(17, 54.0, 34.0, 400.0, 20.0, 10.0);
-        assert!(scrolling.contains(&-2));
-        assert!(scrolling.contains(&-1));
+        let scrolling_down = visible_row_range(17, 54.0, 34.0, 400.0, 20.0, 10.0);
+        assert!(scrolling_down.contains(&-2));
+        assert!(scrolling_down.contains(&-1));
 
-        // At rest, row -1 does not leak into the top padding.
+        // Scrolling up or at rest: row -1 still intersects y=34..54 and must
+        // not disappear.
+        let scrolling_up = visible_row_range(17, 54.0, 34.0, 400.0, 20.0, -8.0);
+        assert!(scrolling_up.contains(&-1));
+
         let at_rest = visible_row_range(17, 54.0, 34.0, 400.0, 20.0, 0.0);
-        assert_eq!(at_rest.start, 0);
+        assert!(at_rest.contains(&-1));
     }
 
     #[test]
